@@ -65,6 +65,8 @@ MAX_POSITION_SIZE=100000
 
 ## Authentication Flow
 
+> **Starting in live mode needs a login first.** With `BROKER_PROVIDER=zerodha` the server refuses to start until it can log in with `BROKER_ACCESS_TOKEN`, `BROKER_REQUEST_TOKEN` + `BROKER_API_SECRET`, or the automated login (`ZERODHA_USER_ID`, `ZERODHA_PASSWORD`, `ZERODHA_TOTP_SECRET` + `BROKER_API_SECRET`). The flow below saves a token for the user who logs in, on a server that is already running; it doesn't replace those settings. Set `PAPER_TRADING=true` to start without a live login.
+
 Zerodha uses **OAuth2** authentication with the following flow:
 
 ```

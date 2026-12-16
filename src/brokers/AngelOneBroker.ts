@@ -3,7 +3,7 @@ import type { AngelOneOrderBookEntry, AngelOnePosition, OrderParams } from "smar
 import { authenticator } from "otplib";
 import PaperBroker from "./PaperBroker";
 import type BrokerClient from "./BrokerClient";
-import type { BrokerOrderQuote } from "./BrokerClient";
+import type { BrokerOrderQuote, BrokerOrderStatus } from "./BrokerClient";
 import type {
   BrokerOrderExecution,
   BrokerOrderRequest,
@@ -34,6 +34,8 @@ const DEFAULT_DEPENDENCIES: AngelOneBrokerDependencies = {
 
 const FALLBACK_VALIDITY_MINUTES = 30;
 
+const TERMINAL_ORDER_STATUSES = ["complete", "rejected", "cancelled"];
+
 /**
  * Angel One broker implementation with paper trading fallback
  * Provides free order execution for Indian markets via Angel One SmartAPI
@@ -57,35 +59,30 @@ export class AngelOneBroker implements BrokerClient {
     this.dependencies = dependencies;
   }
 
+  /**
+   * Log in to Angel One. Rejects when no session can be established, so a
+   * connected broker is always one that can place orders.
+   */
   async connect(): Promise<void> {
     if (this.connected) {
       return;
     }
 
-    await this.fallback.connect();
-
     if (!this.config.apiKey || !this.config.clientId || !this.config.password) {
-      logger.warn(
-        { broker: this.name },
-        "Angel One broker disabled: missing credentials, using paper fallback"
-      );
-      this.connected = true;
-      return;
+      throw new Error("Angel One broker not connected: missing credentials");
     }
+
+    await this.fallback.connect();
 
     try {
       this.smartApi = this.dependencies.createClient(this.config.apiKey);
-
-      // Attempt authentication
       await this.authenticate();
-
       this.connected = true;
       logger.info({ broker: this.name }, "Angel One broker connected successfully");
     } catch (error) {
-      logger.error({ err: error }, "Failed to initialize Angel One broker");
       this.smartApi = undefined;
       this.authenticated = false;
-      this.connected = true; // Still mark as connected to use fallback
+      throw error;
     }
   }
 
@@ -303,7 +300,9 @@ export class AngelOneBroker implements BrokerClient {
   }
 
   /**
-   * Get order details from Angel One
+   * Fill state of an order Angel One just accepted. If that can't be read, or
+   * the order is still working, it is reported as not filled *yet*: calling it
+   * rejected (or throwing) would invite a duplicate order.
    */
   private async getOrderDetails(orderId: string): Promise<{
     status: BrokerOrderExecution["status"];
@@ -311,51 +310,56 @@ export class AngelOneBroker implements BrokerClient {
     averagePrice: number;
     executedAt: Date;
   }> {
-    if (!this.smartApi) {
-      throw new Error("SmartAPI client not initialized");
-    }
-
+    let order: AngelOneOrderBookEntry | undefined;
     try {
-      const response = await this.smartApi.getOrderBook();
-
-      if (!response.status || !Array.isArray(response.data)) {
-        throw new Error("Failed to fetch order book");
-      }
-
-      const order = response.data.find((o: AngelOneOrderBookEntry) => o.orderid === orderId);
-
-      if (!order) {
-        return {
-          status: "REJECTED",
-          filledQuantity: 0,
-          averagePrice: 0,
-          executedAt: this.dependencies.now(),
-        };
-      }
-
-      const filledQuantity = parseInt(order.filledshares || "0", 10);
-      const totalQuantity = parseInt(order.quantity || "0", 10);
-      const averagePrice = parseFloat(order.averageprice || "0");
-
-      let status: BrokerOrderExecution["status"] = "REJECTED";
-      if (filledQuantity === totalQuantity && filledQuantity > 0) {
-        status = "FILLED";
-      } else if (filledQuantity > 0) {
-        status = "PARTIALLY_FILLED";
-      }
-
-      return {
-        status,
-        filledQuantity,
-        averagePrice,
-        executedAt: order.updatetime
-          ? new Date(order.updatetime)
-          : this.dependencies.now(),
-      };
+      order = await this.findOrder(orderId);
     } catch (error) {
       logger.error({ err: error, orderId }, "Failed to get order details");
-      throw error;
     }
+
+    const filledQuantity = parseInt(order?.filledshares || "0", 10);
+    const totalQuantity = parseInt(order?.quantity || "0", 10);
+    const refused = ["rejected", "cancelled"].includes(order?.status?.toLowerCase() ?? "");
+
+    let status: BrokerOrderExecution["status"] = "PARTIALLY_FILLED";
+    if (filledQuantity > 0 && filledQuantity === totalQuantity) {
+      status = "FILLED";
+    } else if (filledQuantity === 0 && refused) {
+      status = "REJECTED";
+    }
+
+    return {
+      status,
+      filledQuantity,
+      averagePrice: parseFloat(order?.averageprice || "0"),
+      executedAt: order?.updatetime
+        ? new Date(order.updatetime)
+        : this.dependencies.now(),
+    };
+  }
+
+  async getOrderStatus(orderId: string): Promise<BrokerOrderStatus | null> {
+    if (!this.authenticated) return null;
+    try {
+      const order = await this.findOrder(orderId);
+      if (!order) return null;
+      return {
+        open: !TERMINAL_ORDER_STATUSES.includes(order.status?.toLowerCase() ?? ""),
+        filledQuantity: parseInt(order.filledshares || "0", 10),
+        averagePrice: parseFloat(order.averageprice || "0"),
+      };
+    } catch (error) {
+      logger.warn({ err: error, orderId }, "Failed to fetch Angel One order status");
+      return null;
+    }
+  }
+
+  private async findOrder(orderId: string): Promise<AngelOneOrderBookEntry | undefined> {
+    const response = await this.smartApi?.getOrderBook();
+    if (!response?.status || !Array.isArray(response.data)) {
+      throw new Error("Failed to fetch order book");
+    }
+    return response.data.find((o: AngelOneOrderBookEntry) => o.orderid === orderId);
   }
 
   /**

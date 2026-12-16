@@ -33,6 +33,19 @@ export interface BrokerClient {
    * survives a restart, so the app's own ledger is its truth.
    */
   getHoldings?(): Promise<BrokerHolding[] | null>;
+  /**
+   * What became of an order placed earlier, or null when the broker can't say.
+   * Optional: paper orders fill at once, so there is nothing to follow up.
+   */
+  getOrderStatus?(orderId: string): Promise<BrokerOrderStatus | null>;
+}
+
+export interface BrokerOrderStatus {
+  /** Still working at the exchange: more of it may fill. */
+  open: boolean;
+  /** Total filled so far. */
+  filledQuantity: number;
+  averagePrice: number;
 }
 
 export interface BrokerHolding {

@@ -69,6 +69,8 @@ export interface MarketTick {
   price: number;
   volume: number;
   averagePrice?: number;
+  /** The previous trading day's close, when the feed sends it. */
+  previousClose?: number;
   timestamp: Date;
 }
 

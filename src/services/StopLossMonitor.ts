@@ -15,7 +15,30 @@ export interface StopLossMonitorOptions {
     stopLossRepository: StopLossRepo;
     riskManager: RiskManager;
     brokerFactory?: (userId: string) => Promise<BrokerClient>;
+    /** Clock in ms, for tests. */
+    now?: () => number;
 }
+
+const STOP_LOSS_TAG = "STOP-LOSS";
+
+/**
+ * Pause after a sell that didn't fully fill, before sending another or asking
+ * the broker again: a stop stays breached, so every tick would otherwise retry.
+ */
+const RETRY_DELAY_MS = 10_000;
+
+/** A stop-loss order that hadn't fully filled when placeOrder() returned. */
+interface UnsettledOrder {
+    userId: string;
+    orderId: string;
+    request: BrokerOrderRequest;
+    /** Part of it already booked in the ledger. */
+    filledQuantity: number;
+    averagePrice: number;
+    event: StopLossTriggeredEvent;
+}
+
+type TradeFill = Pick<Trade, "symbol" | "side" | "quantity" | "price">;
 
 export interface StopLossTriggeredEvent {
     config: StopLossConfig;
@@ -30,6 +53,8 @@ export interface StopLossTriggeredEvent {
  * - Subscribe to MarketDataService tick events
  * - Check each tick against active stop-losses
  * - Execute MARKET SELL orders when stop-loss is breached
+ * - Keep the stop armed for whatever quantity didn't sell, without sending a
+ *   second order while the first may still fill
  * - Support trailing stop-loss (updates high water mark on price increase)
  * - Auto-create stop-losses when positions are opened
  */
@@ -41,6 +66,10 @@ export class StopLossMonitor extends EventEmitter {
     private readonly brokerFactory?: (userId: string) => Promise<BrokerClient>;
     private readonly symbolQueues = new Map<string, Promise<void>>();
     private readonly tickQueues = new Map<string, Promise<void>>();
+    /** In memory only: after a restart a breached stop sends a fresh order. */
+    private readonly unsettledOrders = new Map<string, UnsettledOrder>();
+    private readonly retryAt = new Map<string, number>();
+    private readonly now: () => number;
 
     private isMonitoring = false;
     private readonly DEFAULT_TRAILING_PERCENT = env.defaultTrailingStopPercent;
@@ -52,15 +81,24 @@ export class StopLossMonitor extends EventEmitter {
         this.repository = options.stopLossRepository;
         this.riskManager = options.riskManager;
         this.brokerFactory = options.brokerFactory;
+        this.now = options.now ?? Date.now;
     }
 
     /**
      * Handle trade execution - auto-create or update stop-losses
+     */
+    private handleTradeExecuted = async (data: { trade: Trade, userId: string, request?: BrokerOrderRequest }): Promise<void> => {
+        // The monitor takes its own sells off the stop itself (even if it is
+        // stopped while the order is out); doing it here too would count twice.
+        if (data.request?.tag?.startsWith(STOP_LOSS_TAG)) return;
+        await this.queueTradeUpdate(data.userId, data.trade);
+    };
+
+    /**
      * Uses promise-chaining queue per symbol to ensure trades are processed
      * in order without dropping any updates.
      */
-    private handleTradeExecuted = async (data: { trade: Trade, userId: string }): Promise<void> => {
-        const { trade, userId } = data;
+    private async queueTradeUpdate(userId: string, trade: TradeFill): Promise<void> {
         const queueKey = `${userId}:${trade.symbol}`;
         const existing = this.symbolQueues.get(queueKey) ?? Promise.resolve();
         const next = existing
@@ -76,12 +114,12 @@ export class StopLossMonitor extends EventEmitter {
             });
         this.symbolQueues.set(queueKey, next);
         await next;
-    };
+    }
 
     /**
      * Process a single trade update (called within queue)
      */
-    private async processTradeUpdate(userId: string, trade: Trade): Promise<void> {
+    private async processTradeUpdate(userId: string, trade: TradeFill): Promise<void> {
         if (trade.side === "BUY") {
             await this.onPositionOpened(userId, trade);
         } else {
@@ -203,7 +241,7 @@ export class StopLossMonitor extends EventEmitter {
      * Auto-create stop-loss when a position is opened
      * Called by TradingEngine after trade execution
      */
-    async onPositionOpened(userId: string, trade: Trade): Promise<void> {
+    async onPositionOpened(userId: string, trade: TradeFill): Promise<void> {
         if (trade.side !== "BUY") {
             // Only set stop-loss for LONG positions (BUY entries)
             // For SHORT positions, we'd need a stop-loss above entry (future enhancement)
@@ -237,7 +275,7 @@ export class StopLossMonitor extends EventEmitter {
     /**
      * Adjust stop-loss when a position is reduced
      */
-    async onPositionReduced(userId: string, trade: Trade): Promise<void> {
+    async onPositionReduced(userId: string, trade: TradeFill): Promise<void> {
         if (trade.side !== "SELL") return;
 
         const existing = this.repository.get(userId, trade.symbol);
@@ -281,6 +319,10 @@ export class StopLossMonitor extends EventEmitter {
      * Process a single tick for stop-loss evaluation (called within queue)
      */
     private async processTickForSymbol(tick: MarketTick): Promise<void> {
+        for (const [key, order] of this.unsettledOrders) {
+            if (order.request.symbol === tick.symbol && !this.isWaiting(key)) await this.settleOrder(key, order);
+        }
+
         const configs = this.repository.getBySymbol(tick.symbol);
         if (configs.length === 0) return;
 
@@ -300,7 +342,8 @@ export class StopLossMonitor extends EventEmitter {
             }
 
             // Check if stop-loss is breached
-            if (tick.price <= currentConfig.stopLossPrice) {
+            const key = `${config.userId}:${config.symbol}`;
+            if (tick.price <= currentConfig.stopLossPrice && !this.unsettledOrders.has(key) && !this.isWaiting(key)) {
                 // Pass true to skip lock check because queue already serializes access
                 await this.executeStopLoss(currentConfig, tick, true);
             }
@@ -332,8 +375,60 @@ export class StopLossMonitor extends EventEmitter {
         }
     }
 
+    private isWaiting(key: string): boolean {
+        return this.now() < (this.retryAt.get(key) ?? 0);
+    }
+
     /**
-     * Execute stop-loss - sell the position
+     * Find out what became of an order that hadn't fully filled: book what has
+     * filled since, and once it is finished let the stop fire again for the rest.
+     */
+    private async settleOrder(key: string, order: UnsettledOrder): Promise<void> {
+        const { userId, orderId, request, event } = order;
+        this.retryAt.set(key, this.now() + RETRY_DELAY_MS);
+
+        try {
+            const broker = await this.brokerFactory?.(userId);
+            const status = await broker?.getOrderStatus?.(orderId);
+            if (!status) {
+                logger.error(
+                    { symbol: request.symbol, orderId },
+                    "Can't tell whether the last stop-loss order filled; not sending another until the broker says"
+                );
+                return;
+            }
+
+            const quantity = status.filledQuantity - order.filledQuantity;
+            if (quantity > 0) {
+                const price = (status.averagePrice * status.filledQuantity - order.averagePrice * order.filledQuantity) / quantity;
+                await this.tradingEngine.recordFill(userId, request, {
+                    id: orderId,
+                    filledQuantity: quantity,
+                    averagePrice: Number(price.toFixed(4)),
+                    executedAt: new Date(),
+                });
+                order.filledQuantity = status.filledQuantity;
+                order.averagePrice = status.averagePrice;
+                await this.queueTradeUpdate(userId, { symbol: request.symbol, side: request.side, quantity, price });
+            }
+            if (status.open) return;
+
+            this.unsettledOrders.delete(key);
+            this.retryAt.delete(key);
+            if (order.filledQuantity >= request.quantity) {
+                this.emit("stop-loss-executed", {
+                    ...event,
+                    execution: { id: orderId, request, status: "FILLED", filledQuantity: order.filledQuantity, averagePrice: order.averagePrice, executedAt: new Date() },
+                });
+            }
+        } catch (error) {
+            logger.error({ err: error, symbol: request.symbol, orderId }, "Failed to follow up a stop-loss order");
+        }
+    }
+
+    /**
+     * Execute stop-loss - sell the position. The stop is only reduced by what
+     * actually sold, so it stays armed for the rest.
      */
     private async executeStopLoss(config: StopLossConfig, tick: MarketTick, skipLockCheck = false): Promise<void> {
         const event: StopLossTriggeredEvent = {
@@ -362,7 +457,7 @@ export class StopLossMonitor extends EventEmitter {
             quantity: config.quantity,
             type: "MARKET",
             price: 0, // Market order - no price
-            tag: `STOP-LOSS-${Date.now()}`,
+            tag: `${STOP_LOSS_TAG}-${Date.now()}`,
         };
 
         // Note: The skipLockCheck parameter is now only used for logging; 
@@ -370,6 +465,10 @@ export class StopLossMonitor extends EventEmitter {
         if (!skipLockCheck) {
             logger.debug({ symbol: config.symbol }, "Executing stop-loss (not called from tick queue)");
         }
+
+        // Cleared below once everything sold.
+        const key = `${config.userId}:${config.symbol}`;
+        this.retryAt.set(key, this.now() + RETRY_DELAY_MS);
 
         try {
             if (!this.brokerFactory) {
@@ -390,32 +489,36 @@ export class StopLossMonitor extends EventEmitter {
                 signal
             );
 
-            if (result.executions.length > 0) {
-                logger.info(
-                    { symbol: config.symbol, execution: result.executions[0] },
-                    "Stop-loss order executed successfully"
-                );
-
-                // Remove the stop-loss after successful execution
-                await this.repository.delete(config.userId, config.symbol);
-
-                this.emit("stop-loss-executed", {
-                    ...event,
-                    execution: result.executions[0],
-                });
+            const execution = result.executions.at(0);
+            const sold = execution?.filledQuantity ?? 0;
+            if (execution && sold > 0) {
+                await this.queueTradeUpdate(config.userId, { symbol: config.symbol, side: "SELL", quantity: sold, price: execution.averagePrice });
             }
 
-            if (result.failures.length > 0) {
-                logger.error(
-                    { symbol: config.symbol, failures: result.failures },
-                    "Stop-loss order failed"
-                );
+            if (sold >= order.quantity) {
+                this.retryAt.delete(key);
+                logger.info({ symbol: config.symbol, execution }, "Stop-loss order executed successfully");
+                this.emit("stop-loss-executed", { ...event, execution });
+                return;
+            }
 
-                this.emit("stop-loss-failed", {
-                    ...event,
-                    failures: result.failures,
+            // No execution means the broker refused it outright. Anything else
+            // may still be working at the exchange.
+            if (execution) {
+                this.unsettledOrders.set(key, {
+                    userId: config.userId,
+                    orderId: execution.id,
+                    request: order,
+                    filledQuantity: sold,
+                    averagePrice: execution.averagePrice,
+                    event,
                 });
             }
+            logger.error(
+                { symbol: config.symbol, sold, unsold: order.quantity - sold, failures: result.failures },
+                "Stop-loss order didn't fully fill; the stop stays armed for the rest"
+            );
+            this.emit("stop-loss-failed", { ...event, failures: result.failures });
         } catch (error) {
             logger.error({ err: error, symbol: config.symbol }, "Failed to execute stop-loss order");
             this.emit("stop-loss-error", { ...event, error });

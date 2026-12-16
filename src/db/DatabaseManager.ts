@@ -32,6 +32,8 @@ export interface RiskLimitsRecord {
     maxOpenPositions: number;
     stopLossPercent: number;
     circuitBroken?: boolean;
+    /** IST day (YYYY-MM-DD) the breaker tripped. It only applies on that day. */
+    circuitBrokenOn?: string;
 }
 
 export interface ScannerUniverseRecord {

@@ -14,6 +14,8 @@ export interface RiskLimits {
     maxOpenPositions: number;
     stopLossPercent: number;
     circuitBroken?: boolean;
+    /** IST day (YYYY-MM-DD) the breaker tripped. It only applies on that day. */
+    circuitBrokenOn?: string;
 }
 
 // ─── Repository ──────────────────────────────────────────────────────────────
@@ -25,8 +27,8 @@ export interface RiskLimits {
  * in the hot path. Writes go to LMDB and update the cache.
  *
  * Emits:
- *   - `updated: <userId>` with the new RiskLimits
- *   - `updated` (global, for backward compat)
+ *   - `updated:<userId>` with (limits)
+ *   - `updated` with (limits, userId)
  */
 const UNIVERSE_KEY = "scanner:universe";
 const PAPER_CASH_PREFIX = "paperStartingCash:";
@@ -102,11 +104,15 @@ export class SettingsRepo extends EventEmitter {
     }
 
     /**
-     * Reset a user's risk limits to the configured defaults.
+     * Reset a user's risk limits to the configured defaults. A tripped circuit
+     * breaker is not a limit, so it stays tripped (also across a restart).
      */
     async resetToDefaults(userId: string): Promise<RiskLimits> {
-        await this.saveRiskLimits(userId, this.defaults);
-        return { ...this.defaults };
+        const limits: RiskLimits = { ...this.defaults };
+        const { circuitBroken, circuitBrokenOn } = this.getRiskLimits(userId);
+        if (circuitBroken) Object.assign(limits, { circuitBroken, circuitBrokenOn });
+        await this.saveRiskLimits(userId, limits);
+        return limits;
     }
 
     /**

@@ -13,6 +13,7 @@ interface RecordedTick {
   price: number;
   volume: number;
   averagePrice?: number;
+  previousClose?: number;
 }
 
 /**
@@ -220,11 +221,13 @@ describe("AngelOneTickerService", () => {
       last_traded_price: "12345",
       avg_traded_price: "12000",
       vol_traded: "100",
+      close_price: "12500",
     });
 
     assert.equal(marketData.calls.length, 1);
     assert.equal(marketData.calls[0].symbol, "RELIANCE");
     assert.equal(marketData.calls[0].price, 123.45);
+    assert.equal(marketData.calls[0].previousClose, 125);
 
     // LTP of 0 must be dropped.
     FakeWebSocketV2.emitTick({

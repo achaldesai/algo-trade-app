@@ -45,4 +45,21 @@ describe("ReconciliationService", () => {
         assert.strictEqual(result.discrepancies[0].symbol, "AAPL");
         assert.strictEqual(result.discrepancies[0].action, "SYNC_FROM_BROKER");
     });
+
+    it("skips a user whose broker can't log in and still reconciles the others", async () => {
+        const broker = { isConnected: () => true, getPositions: async () => [{ symbol: "TCS", side: "BUY", quantity: 5, price: 100 }] };
+        const twoUsers = new ReconciliationService(
+            async (userId) => {
+                if (userId === "logged-out") throw new Error("No valid authentication method available");
+                return broker as unknown as BrokerClient;
+            },
+            mockPortfolioService as PortfolioService,
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            { listUsers: () => [{ id: "logged-out" }, { id: "logged-in" }] } as any
+        );
+
+        const result = await twoUsers.reconcilePeriodic();
+
+        assert.deepStrictEqual(result.discrepancies.map((d) => [d.userId, d.symbol]), [["logged-in", "TCS"]]);
+    });
 });

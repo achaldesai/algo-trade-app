@@ -61,7 +61,15 @@
   - the default VWAP only trades WATCHLIST stocks;
   - paper buys can't spend more than the paper cash.
 
+### Safety fixes
+- **Daily loss limit**: it never worked, because nothing told the risk manager about losses, and a tripped circuit breaker stayed tripped for good. Today's real P&L now feeds it before every order and every 5 seconds, using live prices, with positions from earlier days measured from yesterday's close. The breaker clears at midnight IST, and survives a restart on the day it tripped.
+- **Risk settings**: changed limits apply at once instead of after a restart. Resetting them to defaults no longer clears a tripped breaker.
+- **Stop-losses** stay armed for whatever didn't sell. They used to be deleted even when the order was rejected or only part-filled. The monitor checks what became of the first order before sending another, so it can't sell twice. Rejected orders are now reported as failures.
+- **Feed gaps**: trading resumes after a price gap only if the gap is what stopped it, not after STOP or panic sell.
+- **Live broker login**: a failed Zerodha or Angel One login no longer counts as connected. **The server now refuses to start in live mode without a valid login** (an expired access token included); use `PAPER_TRADING=true` to start without one. A failed automated Zerodha login no longer writes the request, password included, to the log.
+
 ### Known limitations (beta)
+- A tripped circuit breaker can't be cleared by hand before midnight IST, and it blocks strategy sells as well as buys. Stop-losses and panic sell still work.
 - Backtests use daily bars only, since the historical providers have no intraday data. With the default fixed share count, backtests are usually far less invested than buy-and-hold (see `exposurePct`); use percent sizing to compare fairly.
 - Daily strategies trade at 15:15 IST at the latest price. Holidays are inferred from the absence of ticks, not from an exchange calendar.
 - Angel One is used for market data only; live orders route through Zerodha.

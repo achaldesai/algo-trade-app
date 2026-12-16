@@ -127,9 +127,9 @@ function buildPhases(app: Express): LifecyclePhase[] {
                 if (!state.container) return;
 
                 const broker = state.container.brokerClient;
-                await broker.connect();
 
                 if (env.brokerProvider === "paper" || env.paperTrading) {
+                    await broker.connect();
                     logger.info(
                         { broker: broker.name },
                         "Paper broker connected"
@@ -137,9 +137,13 @@ function buildPhases(app: Express): LifecyclePhase[] {
                     return;
                 }
 
-                if (!broker.isConnected()) {
+                // Live brokers reject connect() when they can't log in.
+                try {
+                    await broker.connect();
+                } catch (error) {
                     throw new Error(
-                        `Broker not authenticated for provider: ${env.brokerProvider}. Run authentication first.`
+                        `Broker not authenticated for provider: ${env.brokerProvider}. Fix its login settings, or start with PAPER_TRADING=true.`,
+                        { cause: error }
                     );
                 }
                 logger.info(
@@ -312,6 +316,9 @@ function buildPhases(app: Express): LifecyclePhase[] {
                 // Daily strategies run once a day near the close (only while trading is on)
                 state.container.dailyStrategyRunner.start();
 
+                // Feed today's P&L to the daily loss limit
+                state.container.dailyLossMonitor.start();
+
                 // Start feed health monitor (fail-safe kill switch)
                 state.container.feedHealthMonitor.start();
                 logger.info("Feed health monitor started");
@@ -364,8 +371,9 @@ function buildPhases(app: Express): LifecyclePhase[] {
                 // Stop stop-loss monitor
                 state.container.stopLossMonitor.stop();
 
-                // Stop feed health monitor
+                // Stop feed health and daily loss monitors
                 state.container.feedHealthMonitor.stop();
+                state.container.dailyLossMonitor.stop();
             },
         },
 

@@ -145,6 +145,7 @@ const createPortfolioServiceStub = () => {
         totalTrades: recorded.length,
       } satisfies PortfolioSnapshot;
     },
+    getDailyPnl: () => ({ realized: 0, unrealized: 0 }),
     async recordExternalTrade(trade: Trade): Promise<void> {
       recorded.push(trade);
     },
@@ -208,6 +209,31 @@ describe("TradingEngine broker fallback", () => {
     assert.equal(result.executions[0].failures.length, 1);
     assert.equal(recorded.length, 0);
     assert.equal(failedEvents.length, 1);
+  });
+
+  it("reports a rejected order as a failure, not an execution", async () => {
+    const broker = new PlaceOrderFailingBroker();
+    broker.placeOrder = async (request) => ({
+      id: "o1", request, status: "REJECTED", filledQuantity: 0, averagePrice: 0, executedAt: new Date(), message: "RMS: margin exceeds",
+    });
+    const { service: portfolioService, recorded } = createPortfolioServiceStub();
+    const engine = new TradingEngine({
+      brokerFactory: async () => broker,
+      portfolioService,
+      marketData: new MarketDataService(),
+      riskManager: createTestRiskManager(),
+    });
+    const failedEvents: Array<{ error: string }> = [];
+    engine.on("trade-failed", (data) => failedEvents.push(data));
+    const strategy = new TestStrategy(broker);
+    engine.registerStrategy(strategy);
+
+    const result = await engine.evaluate(strategy.id, "test-user");
+
+    assert.deepEqual(result.executions[0].executions, []);
+    assert.match(result.executions[0].failures[0].error, /RMS: margin exceeds/);
+    assert.equal(failedEvents.length, 1);
+    assert.equal(recorded.length, 0);
   });
 
   it("does not execute a skipped signal (no orders)", async () => {
@@ -320,6 +346,18 @@ describe("TradingEngine.sellAllPositions", () => {
       marketData: new MarketDataService(),
       riskManager: createTestRiskManager(),
     });
+
+  it("needs no broker login when there is nothing to close", async () => {
+    const engine = new TradingEngine({
+      brokerFactory: async () => {
+        throw new Error("Broker unavailable");
+      },
+      portfolioService: ledgerOf([["INFY", "BUY", 10, 1500], ["INFY", "SELL", 10, 1510]]).service,
+      marketData: new MarketDataService(),
+      riskManager: createTestRiskManager(),
+    });
+    assert.deepEqual(await engine.sellAllPositions("u"), { openPositions: 0, closed: [], executions: [], failures: [], notes: [] });
+  });
 
   it("closes the ledger's net positions on a restarted paper broker, at the last ledger price", async () => {
     // The 2026-11-19 case: five 10-share longs, server restarted, no live ticks.

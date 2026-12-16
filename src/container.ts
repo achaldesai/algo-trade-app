@@ -43,6 +43,7 @@ import { TradingLoopService } from "./services/TradingLoopService";
 import { AutoTradingService } from "./services/AutoTradingService";
 import { TokenRefreshService } from "./services/TokenRefreshService";
 import FeedHealthMonitor from "./services/FeedHealthMonitor";
+import DailyLossMonitor from "./services/DailyLossMonitor";
 
 // PostgreSQL & Redis (optional)
 import { PostgresManager } from "./db/postgres/PostgresManager";
@@ -94,6 +95,7 @@ export interface AppContainer {
   accountService: AccountService;
   tokenRefreshService: TokenRefreshService;
   feedHealthMonitor: FeedHealthMonitor;
+  dailyLossMonitor: DailyLossMonitor;
 
   // Optional: PostgreSQL layer (available when DATABASE_URL is set)
   postgresManager?: PostgresManager;
@@ -216,8 +218,8 @@ export function createContainer(dbManager: DatabaseManager): AppContainer {
 
   // ── Core Services ────────────────────────────────────────────────────────
 
-  const portfolioService = new PortfolioService(portfolioRepo);
   const marketDataService = new MarketDataService();
+  const portfolioService = new PortfolioService(portfolioRepo, marketDataService);
   const historicalDataService = buildHistoricalDataService();
   const marketScannerService = new MarketScannerService(
     historicalDataService,
@@ -268,6 +270,8 @@ export function createContainer(dbManager: DatabaseManager): AppContainer {
     riskManager,
     brokerFactory: (userId: string) => brokerFactory.getBroker(userId),
   });
+
+  const dailyLossMonitor = new DailyLossMonitor({ userRepo, portfolioService, riskManager });
 
   // ── Audit & Observability ────────────────────────────────────────────────
 
@@ -343,6 +347,7 @@ export function createContainer(dbManager: DatabaseManager): AppContainer {
     tradingLoopService,
     notificationService,
     auditLogService,
+    isManuallyStopped: () => autoTradingService.getAutoStartStatus().manuallyStopped,
   });
 
   // ── Health (created after tradingLoopService) ────────────────────────────
@@ -391,6 +396,7 @@ export function createContainer(dbManager: DatabaseManager): AppContainer {
     autoTradingService,
     tokenRefreshService,
     feedHealthMonitor,
+    dailyLossMonitor,
   };
 }
 
