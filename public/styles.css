@@ -258,7 +258,7 @@ header {
    ==================================================== */
 .pnl-cards {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(5, 1fr);
     gap: 10px;
 }
 
@@ -295,6 +295,9 @@ header {
 .pnl-value.profit { color: var(--success); }
 .pnl-value.loss { color: var(--error); }
 .pnl-value.neutral { color: var(--text-primary); }
+
+.pnl-note { font-size: 11px; color: var(--text-secondary); }
+.pnl-note.loss { color: var(--error); }
 
 /* ====================================================
    Positions table
@@ -577,6 +580,7 @@ details.settings-section > *:not(summary) { padding: 0 16px 14px; }
    ==================================================== */
 @media (max-width: 900px) {
     .pnl-cards { grid-template-columns: repeat(2, 1fr); }
+    .pnl-trades { grid-column: 1 / -1; }
     .grid-layout { grid-template-columns: 1fr; }
     header { flex-wrap: wrap; }
     .status-strip { order: 3; width: 100%; }

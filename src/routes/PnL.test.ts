@@ -48,6 +48,7 @@ const mockPortfolioService = {
     getSnapshot: mock.fn(() => mockSnapshot),
     getTradeSummaries: mock.fn(() => mockSnapshot.positions),
     getRealizedPnl: mock.fn(() => 50),
+    getDailyPnl: mock.fn(() => ({ realized: 50, unrealized: 100 })),
 };
 
 const mockMarketDataService = {
@@ -55,7 +56,7 @@ const mockMarketDataService = {
 };
 
 const mockRiskManager = {
-    getStatus: mock.fn(() => ({ circuitBroken: false })),
+    getStatus: mock.fn(() => ({ circuitBroken: false, limits: { maxDailyLoss: 5000 } })),
 };
 
 // Mock Container
