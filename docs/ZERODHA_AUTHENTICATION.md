@@ -156,6 +156,7 @@ Content-Type: application/json
 
 - Zerodha access tokens expire at **6:00 AM IST** every day
 - You need to re-authenticate daily
+- A new login is used from the next order on; no restart needed
 
 ---
 
