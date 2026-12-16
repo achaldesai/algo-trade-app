@@ -8,6 +8,7 @@ import { DatabaseManager } from "./db/DatabaseManager";
 import { PortfolioRepo } from "./db/repositories/PortfolioRepo";
 import { SettingsRepo } from "./db/repositories/SettingsRepo";
 import { StopLossRepo } from "./db/repositories/StopLossRepo";
+import { OpenOrderRepo } from "./db/repositories/OpenOrderRepo";
 import { AuditLogRepo } from "./db/repositories/AuditLogRepo";
 import { TokenRepo } from "./db/repositories/TokenRepo";
 import { UserRepo } from "./db/repositories/UserRepo";
@@ -64,6 +65,7 @@ export interface AppContainer {
   portfolioRepo: PortfolioRepo;
   settingsRepo: SettingsRepo;
   stopLossRepo: StopLossRepo;
+  openOrderRepo: OpenOrderRepo;
   auditLogRepo: AuditLogRepo;
   tokenRepo: TokenRepo;
   userRepo: UserRepo;
@@ -210,6 +212,8 @@ export function createContainer(dbManager: DatabaseManager): AppContainer {
   const stopLossRepo = new StopLossRepo(dbManager);
   stopLossRepo.load(); // Populate cache from LMDB
 
+  const openOrderRepo = new OpenOrderRepo(dbManager);
+
   const auditLogRepo = new AuditLogRepo(dbManager);
   const tokenRepo = new TokenRepo(dbManager);
   const userRepo = new UserRepo(dbManager);
@@ -260,7 +264,8 @@ export function createContainer(dbManager: DatabaseManager): AppContainer {
   const reconciliationService = new ReconciliationService(
     (userId: string) => brokerFactory.getBroker(userId),
     portfolioService,
-    userRepo
+    userRepo,
+    (userId, symbol) => openOrderMonitor.isFollowing(userId, symbol),
   );
 
   // ── Monitors & Safety ────────────────────────────────────────────────────
@@ -272,12 +277,14 @@ export function createContainer(dbManager: DatabaseManager): AppContainer {
     riskManager,
     brokerFactory: (userId: string) => brokerFactory.getBroker(userId),
     cancelSells: (userId, symbol) => openOrderMonitor.cancelSells(userId, symbol),
+    openOrderRepository: openOrderRepo,
   });
 
   const dailyLossMonitor = new DailyLossMonitor({ userRepo, portfolioService, riskManager });
 
   const openOrderMonitor = new OpenOrderMonitor({
     tradingEngine,
+    repository: openOrderRepo,
     brokerFactory: (userId: string) => brokerFactory.getBroker(userId),
   });
 
@@ -378,6 +385,7 @@ export function createContainer(dbManager: DatabaseManager): AppContainer {
     portfolioRepo,
     settingsRepo,
     stopLossRepo,
+    openOrderRepo,
     auditLogRepo,
     tokenRepo,
     userRepo,

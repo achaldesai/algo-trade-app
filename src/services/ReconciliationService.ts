@@ -40,7 +40,9 @@ export class ReconciliationService {
     constructor(
         private readonly brokerFactory: (userId: string) => Promise<BrokerClient>,
         private readonly portfolioService: PortfolioService,
-        private readonly userRepository: UserRepo
+        private readonly userRepository: UserRepo,
+        /** Whether an open order's fills will be booked anyway (OpenOrderMonitor). */
+        private readonly isFollowingOrder: (userId: string, symbol: string) => boolean = () => false
     ) { }
 
     /**
@@ -144,7 +146,7 @@ export class ReconciliationService {
                         );
 
                         // Auto-sync from broker on startup for positions we don't have locally
-                        if (isStartup && discrepancy.action === "SYNC_FROM_BROKER") {
+                        if (isStartup && discrepancy.action === "SYNC_FROM_BROKER" && !this.isFollowingOrder(user.id, symbol)) {
                             await this.syncFromBroker(user.id, symbol, brokerPositions);
                             syncedSymbols.push({ userId: user.id, symbol });
                         }

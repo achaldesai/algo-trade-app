@@ -5,6 +5,7 @@ import type MarketDataService from "./MarketDataService";
 import type TradingEngine from "./TradingEngine";
 import type { StopLossConfig } from "../db/repositories/StopLossRepo";
 import type { StopLossRepo } from "../db/repositories/StopLossRepo";
+import type { OpenOrderRepo } from "../db/repositories/OpenOrderRepo";
 import type { RiskManager } from "./RiskManager";
 import { fillSince } from "../utils/fills";
 import { istDayKey } from "../utils/marketHours";
@@ -19,6 +20,8 @@ export interface StopLossMonitorOptions {
     brokerFactory?: (userId: string) => Promise<BrokerClient>;
     /** Calls off a strategy's open sells of a stock (OpenOrderMonitor). */
     cancelSells?: (userId: string, symbol: string) => Promise<void>;
+    /** Where OpenOrderMonitor saves open orders; kept up to date with this monitor's own. */
+    openOrderRepository?: Pick<OpenOrderRepo, "save" | "delete">;
     /** Clock in ms, for tests. */
     now?: () => number;
 }
@@ -74,9 +77,10 @@ export class StopLossMonitor extends EventEmitter {
     private readonly riskManager: RiskManager;
     private readonly brokerFactory?: (userId: string) => Promise<BrokerClient>;
     private readonly cancelSells?: (userId: string, symbol: string) => Promise<void>;
+    private readonly openOrderRepository?: Pick<OpenOrderRepo, "save" | "delete">;
     private readonly symbolQueues = new Map<string, Promise<void>>();
     private readonly tickQueues = new Map<string, Promise<void>>();
-    /** In memory only: after a restart a breached stop sends a fresh order. */
+    /** After a restart OpenOrderMonitor follows these up instead. */
     private readonly unsettledOrders = new Map<string, UnsettledOrder>();
     private readonly retryAt = new Map<string, number>();
     private readonly now: () => number;
@@ -92,6 +96,7 @@ export class StopLossMonitor extends EventEmitter {
         this.riskManager = options.riskManager;
         this.brokerFactory = options.brokerFactory;
         this.cancelSells = options.cancelSells;
+        this.openOrderRepository = options.openOrderRepository;
         this.now = options.now ?? Date.now;
         // Not tied to start()/stop(): an order can fill after trading was
         // stopped, and its stop must still cover exactly the shares held.
@@ -430,7 +435,7 @@ export class StopLossMonitor extends EventEmitter {
                         { symbol: request.symbol, userId, orderId, booked: order.filledQuantity, ordered: request.quantity },
                         "Never learned how a stop-loss order ended; the stop can fire again. Compare the ledger with the broker"
                     );
-                    this.forgetOrder(key, order);
+                    await this.forgetOrder(key, order);
                     return;
                 }
                 logger.error(
@@ -447,9 +452,12 @@ export class StopLossMonitor extends EventEmitter {
                 order.averagePrice = status.averagePrice;
                 await this.queueTradeUpdate(userId, { symbol: request.symbol, side: request.side, quantity: fill.filledQuantity, price: fill.averagePrice });
             }
-            if (status.open) return;
+            if (status.open) {
+                if (fill) await this.openOrderRepository?.save({ orderId, userId, request, filledQuantity: order.filledQuantity, averagePrice: order.averagePrice, day: order.day });
+                return;
+            }
 
-            this.forgetOrder(key, order);
+            await this.forgetOrder(key, order);
             if (order.filledQuantity >= request.quantity) {
                 this.emit("stop-loss-executed", {
                     ...event,
@@ -461,10 +469,11 @@ export class StopLossMonitor extends EventEmitter {
         }
     }
 
-    private forgetOrder(key: string, { userId, request }: UnsettledOrder): void {
+    private async forgetOrder(key: string, { userId, orderId, request }: UnsettledOrder): Promise<void> {
         this.unsettledOrders.delete(key);
         this.retryAt.delete(key);
         this.tradingEngine.orderFinished(userId, request);
+        await this.openOrderRepository?.delete(orderId);
     }
 
     /**

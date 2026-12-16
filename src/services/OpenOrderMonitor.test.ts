@@ -7,7 +7,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { BrokerClient, BrokerOrderStatus } from "../brokers/BrokerClient";
 import type { AppContainer } from "../container";
 import type { DatabaseManager } from "../db/DatabaseManager";
-import type { BrokerOrderRequest } from "../types";
+import type { BrokerOrderRequest, Trade } from "../types";
 
 // These tests place orders through the real wiring, so pin it to paper and mute
 // webhooks before env.ts loads: a local .env may point at a live broker.
@@ -36,6 +36,10 @@ describe("Orders that fill after placeOrder() returned", () => {
   /** Quantities ordered, and ids called off, at the scripted broker. */
   let ordered: number[];
   let calledOff: string[];
+  /** What the broker lists as today's trades, for reconciliation. */
+  let brokerTrades: Trade[];
+  /** A new process on the same store. */
+  let restart: () => Promise<void>;
 
   beforeEach(async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), "open-orders-"));
@@ -43,17 +47,22 @@ describe("Orders that fill after placeOrder() returned", () => {
     const { createContainer } = await import("../container");
     db = new DatabaseManager(path.join(root, "store"));
     await db.open();
+    const { env } = await import("../config/env");
+    assert.equal(env.paperTrading, true);
     app = createContainer(db);
+    restart = async () => {
+      await sleep(20); // let the last writes land
+      app.stopLossMonitor.stop();
+      app = createContainer(db);
+      wireUp();
+    };
     userId = (await app.userRepo.createUser({ username: "alice", passwordHash: "x", role: "ADMIN" })).id;
-    app.marketDataService.updateTick({ symbol: "INFY", price: 100, volume: 1 });
-
     clock = Date.parse("2026-12-16T10:00:00+05:30");
-    Object.assign(app.openOrderMonitor, { now: () => new Date(clock) });
-    Object.assign(app.stopLossMonitor, { now: () => clock });
     statuses = [];
     statusCalls = 0;
     ordered = [];
     calledOff = [];
+    brokerTrades = [];
 
     const broker = {
       name: "scripted",
@@ -71,13 +80,20 @@ describe("Orders that fill after placeOrder() returned", () => {
         };
       },
       cancelOrder: async (orderId: string) => void calledOff.push(orderId),
+      getPositions: async () => brokerTrades,
       getOrderStatus: async () => {
         statusCalls += 1;
         return statuses.shift() ?? null;
       },
     } as unknown as BrokerClient;
-    app.brokerFactory.getBroker = async () => broker;
-    app.stopLossMonitor.start(); // as START does
+    const wireUp = () => {
+      app.marketDataService.updateTick({ symbol: "INFY", price: 100, volume: 1 });
+      Object.assign(app.openOrderMonitor, { now: () => new Date(clock) });
+      Object.assign(app.stopLossMonitor, { now: () => clock });
+      app.brokerFactory.getBroker = async () => broker;
+      app.stopLossMonitor.start(); // as START does
+    };
+    wireUp();
   });
 
   afterEach(async () => {
@@ -266,6 +282,83 @@ describe("Orders that fill after placeOrder() returned", () => {
       statuses = [finished(7)];
       await app.openOrderMonitor.cancelSells(userId);
       assert.equal(position()[0], 3);
+      assert.equal(app.tradingEngine.hasOpenSell(userId, "INFY"), false);
+    });
+  });
+
+  describe("after a restart", () => {
+    const done = (filledQuantity: number, averagePrice = 100): BrokerOrderStatus => ({ open: false, filledQuantity, averagePrice });
+
+    it("books what filled while the server was down, once, and stops asking when the order is done", async () => {
+      await place({ side: "BUY", quantity: 10 }, 3);
+      await restart();
+      statuses = [done(10, 107)];
+      await app.openOrderMonitor.restore();
+      assert.deepEqual(position(), [10, 107]);
+      assert.equal(await stopCovers(), 10);
+
+      await restart();
+      await app.openOrderMonitor.restore();
+      assert.equal(statusCalls, 1);
+      assert.deepEqual(position(), [10, 107]);
+    });
+
+    it("remembers how much of the order was already booked", async () => {
+      await place({ side: "BUY", quantity: 10 }, 0);
+      statuses = [{ open: true, filledQuantity: 6, averagePrice: 100 }];
+      await app.openOrderMonitor.check();
+      await restart();
+      statuses = [done(10)];
+      await app.openOrderMonitor.restore();
+      assert.equal(position()[0], 10);
+    });
+
+    it("doesn't let reconciliation book a followed order's trades as well", async () => {
+      await place({ side: "BUY", quantity: 10 }, 0);
+      await restart();
+      brokerTrades = [{ id: "t1", symbol: "INFY", side: "BUY", quantity: 10, price: 100, executedAt: new Date() }];
+      statuses = [null]; // the order can't be read yet, but the trades can
+      await app.openOrderMonitor.restore();
+      await app.reconciliationService.reconcileOnStartup();
+      assert.equal(position()[0], 0);
+
+      statuses = [done(10)];
+      await app.openOrderMonitor.check();
+      assert.equal(position()[0], 10);
+    });
+
+    it("takes a stop-loss's late fill off the stop, and won't sell the same shares again meanwhile", async () => {
+      await place({ side: "BUY", quantity: 10 }, 10);
+      await stopCovers();
+      filledAtOnce = 4;
+      await priceFallsTo(90);
+      assert.equal(await stopCovers(), 6);
+
+      await restart();
+      statuses = [{ open: true, filledQuantity: 4, averagePrice: 100 }];
+      await app.openOrderMonitor.restore();
+      assert.equal(app.tradingEngine.hasOpenSell(userId, "INFY"), true);
+
+      statuses = [done(10)];
+      await app.openOrderMonitor.check();
+      assert.equal(position()[0], 0);
+      assert.equal(await stopCovers(), undefined);
+      assert.deepEqual(ordered, [10, 10]);
+    });
+
+    it("forgets a stop-loss order that was settled before the restart", async () => {
+      await place({ side: "BUY", quantity: 10 }, 10);
+      await stopCovers();
+      filledAtOnce = 4;
+      await priceFallsTo(90);
+      clock += 10_000;
+      statuses = [done(10)];
+      await priceFallsTo(99);
+      assert.equal(position()[0], 0);
+
+      await restart();
+      await app.openOrderMonitor.restore();
+      assert.equal(statusCalls, 1);
       assert.equal(app.tradingEngine.hasOpenSell(userId, "INFY"), false);
     });
   });

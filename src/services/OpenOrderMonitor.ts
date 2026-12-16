@@ -1,4 +1,6 @@
 import type BrokerClient from "../brokers/BrokerClient";
+import type { OpenOrderRecord } from "../db/DatabaseManager";
+import type { OpenOrderRepo } from "../db/repositories/OpenOrderRepo";
 import type { BrokerOrderExecution } from "../types";
 import { fillSince } from "../utils/fills";
 import { istDayKey } from "../utils/marketHours";
@@ -10,30 +12,22 @@ import type TradingEngine from "./TradingEngine";
 const CHECK_INTERVAL_MS = 5_000;
 
 export interface OpenOrderMonitorDeps {
-    tradingEngine: Pick<TradingEngine, "on" | "recordFill" | "orderFinished">;
+    tradingEngine: Pick<TradingEngine, "on" | "recordFill" | "orderOpened" | "orderFinished">;
     brokerFactory: (userId: string) => Promise<BrokerClient>;
+    repository: Pick<OpenOrderRepo, "list" | "save" | "delete">;
     /** Clock, for tests. */
     now?: () => Date;
-}
-
-interface OpenOrder {
-    userId: string;
-    /** The order, with what the ledger already has of it. */
-    booked: BrokerOrderExecution;
-    /** IST day it was placed. Orders are valid for that day only. */
-    day: string;
 }
 
 /**
  * Books the fills that arrive after placeOrder() has returned, so the ledger,
  * and through it the automatic stop-loss, covers every share the account holds.
  *
- * TradingEngine announces each order that hasn't fully filled; this asks the
- * broker about it until it is finished. Open orders are kept in memory only:
- * after a restart, reconciliation reports what wasn't booked.
+ * TradingEngine announces each order that hasn't fully filled; this saves it
+ * and asks the broker about it until it is finished, also after a restart.
  */
 export class OpenOrderMonitor {
-    private readonly orders = new Map<string, OpenOrder>();
+    private readonly orders = new Map<string, OpenOrderRecord>();
     private readonly now: () => Date;
     /** One look at the broker at a time, so a fill can't be booked twice. */
     private readonly mutex = new AsyncMutex();
@@ -41,15 +35,13 @@ export class OpenOrderMonitor {
 
     constructor(private readonly deps: OpenOrderMonitorDeps) {
         this.now = deps.now ?? (() => new Date());
-        deps.tradingEngine.on("order-open", (data: { userId: string; execution: BrokerOrderExecution }) => {
+        deps.tradingEngine.on("order-open", ({ userId, execution }: { userId: string; execution: BrokerOrderExecution }) => {
+            const { id: orderId, request, filledQuantity, averagePrice } = execution;
+            const order: OpenOrderRecord = { orderId, userId, request, filledQuantity, averagePrice, day: istDayKey(this.now()) };
+            void this.save(order);
             // StopLossMonitor settles its own sells: it has to know the outcome
             // before it may send another.
-            if (data.execution.request.tag?.startsWith(STOP_LOSS_TAG)) return;
-            this.orders.set(data.execution.id, {
-                userId: data.userId,
-                booked: { ...data.execution },
-                day: istDayKey(this.now()),
-            });
+            if (!request.tag?.startsWith(STOP_LOSS_TAG)) this.orders.set(orderId, order);
         });
     }
 
@@ -64,10 +56,34 @@ export class OpenOrderMonitor {
         this.timer = undefined;
     }
 
+    /**
+     * Pick up the orders that were open when the server stopped, and book what
+     * they have filled since. Runs before reconciliation, which compares the
+     * ledger with the broker.
+     *
+     * Stop-loss sells are followed here too: StopLossMonitor starts afresh. They
+     * lose their tag so that it takes their fills off the stop like any sell's.
+     */
+    async restore(): Promise<void> {
+        for (const order of this.deps.repository.list()) {
+            const isStopLoss = order.request.tag?.startsWith(STOP_LOSS_TAG);
+            const request = isStopLoss ? { ...order.request, tag: undefined } : order.request;
+            this.orders.set(order.orderId, { ...order, request });
+            this.deps.tradingEngine.orderOpened(order.userId, request);
+        }
+        if (this.orders.size > 0) logger.info({ count: this.orders.size }, "Following up orders from before the restart");
+        await this.check();
+    }
+
+    /** Whether an order of this stock is being followed, so its fills will be booked here. */
+    isFollowing(userId: string, symbol: string): boolean {
+        return [...this.orders.values()].some((o) => o.userId === userId && o.request.symbol === symbol);
+    }
+
     async check(): Promise<void> {
         if (this.mutex.isLocked) return; // a slow broker: don't queue up checks
         await this.mutex.runExclusive(async () => {
-            for (const [orderId, order] of this.orders) await this.followUp(orderId, order);
+            for (const order of this.orders.values()) await this.followUp(order);
         });
     }
 
@@ -79,8 +95,8 @@ export class OpenOrderMonitor {
      */
     async cancelSells(userId: string, symbol?: string): Promise<void> {
         await this.mutex.runExclusive(async () => {
-            for (const [orderId, order] of this.orders) {
-                const { request } = order.booked;
+            for (const order of this.orders.values()) {
+                const { orderId, request } = order;
                 if (order.userId !== userId || request.side !== "SELL" || (symbol && request.symbol !== symbol)) continue;
                 try {
                     const broker = await this.deps.brokerFactory(userId);
@@ -88,51 +104,67 @@ export class OpenOrderMonitor {
                 } catch (err) {
                     logger.warn({ err, orderId, userId }, "Could not call off an open sell; it may have finished already");
                 }
-                await this.followUp(orderId, order);
+                await this.followUp(order);
             }
         });
     }
 
-    private async followUp(orderId: string, order: OpenOrder): Promise<void> {
+    private async followUp(order: OpenOrderRecord): Promise<void> {
+        const { orderId, userId, request } = order;
         try {
-            if (await this.settle(orderId, order)) this.finish(orderId, order);
+            if (await this.settle(order)) {
+                await this.finish(order);
+                return;
+            }
         } catch (err) {
-            logger.error({ err, orderId, userId: order.userId }, "Failed to follow up an open order");
+            logger.error({ err, orderId, userId }, "Failed to follow up an open order");
         }
-        this.giveUpAfterItsDay(orderId, order);
-    }
-
-    private finish(orderId: string, { userId, booked: { request } }: OpenOrder): void {
-        this.orders.delete(orderId);
-        const another = [...this.orders.values()].some(
-            (o) => o.userId === userId && o.booked.request.symbol === request.symbol && o.booked.request.side === request.side
-        );
-        if (!another) this.deps.tradingEngine.orderFinished(userId, request);
+        if (istDayKey(this.now()) !== order.day) {
+            logger.error(
+                { orderId, userId, symbol: request.symbol, booked: order.filledQuantity, ordered: request.quantity },
+                "Never learned how this order ended; compare the ledger with the broker"
+            );
+            await this.finish(order);
+        }
     }
 
     /** Book what has filled since the last look. True once nothing more can fill. */
-    private async settle(orderId: string, { userId, booked }: OpenOrder): Promise<boolean> {
+    private async settle(order: OpenOrderRecord): Promise<boolean> {
+        const { orderId, userId, request } = order;
         const broker = await this.deps.brokerFactory(userId);
         const status = await broker.getOrderStatus?.(orderId);
         if (!status) return false;
 
-        const fill = fillSince(booked, status);
+        const fill = fillSince(order, status);
         if (fill) {
-            await this.deps.tradingEngine.recordFill(userId, booked.request, { id: orderId, executedAt: this.now(), ...fill });
-            booked.filledQuantity = status.filledQuantity;
-            booked.averagePrice = status.averagePrice;
+            await this.deps.tradingEngine.recordFill(userId, request, { id: orderId, executedAt: this.now(), ...fill });
+            order.filledQuantity = status.filledQuantity;
+            order.averagePrice = status.averagePrice;
+            if (status.open) await this.save(order);
         }
         return !status.open;
     }
 
-    private giveUpAfterItsDay(orderId: string, order: OpenOrder): void {
-        const { userId, booked, day } = order;
-        if (!this.orders.has(orderId) || istDayKey(this.now()) === day) return;
-        this.finish(orderId, order);
-        logger.error(
-            { orderId, userId, symbol: booked.request.symbol, booked: booked.filledQuantity, ordered: booked.request.quantity },
-            "Never learned how this order ended; compare the ledger with the broker"
+    private async finish({ orderId, userId, request }: OpenOrderRecord): Promise<void> {
+        this.orders.delete(orderId);
+        const another = [...this.orders.values()].some(
+            (o) => o.userId === userId && o.request.symbol === request.symbol && o.request.side === request.side
         );
+        if (!another) this.deps.tradingEngine.orderFinished(userId, request);
+        await this.persist(orderId, () => this.deps.repository.delete(orderId));
+    }
+
+    private save(order: OpenOrderRecord): Promise<void> {
+        return this.persist(order.orderId, () => this.deps.repository.save(order));
+    }
+
+    /** A failed write only matters after a restart, so it mustn't stop the follow-up. */
+    private async persist(orderId: string, write: () => Promise<void>): Promise<void> {
+        try {
+            await write();
+        } catch (err) {
+            logger.error({ err, orderId }, "Failed to save an open order; a restart may lose track of it");
+        }
     }
 }
 

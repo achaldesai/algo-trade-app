@@ -289,6 +289,14 @@ function buildPhases(app: Express): LifecyclePhase[] {
                 // Start token refresh scheduler
                 state.container.tokenRefreshService.start();
 
+                // Book what filled while the server was down, before comparing
+                // the ledger with the broker
+                try {
+                    await state.container.openOrderMonitor.restore();
+                } catch (err) {
+                    logger.error({ err }, "Could not pick up open orders from before the restart");
+                }
+
                 // Reconcile positions on startup
                 try {
                     const result =
