@@ -4,6 +4,7 @@ import type {
     AuditLogQuery,
     AuditEventType,
 } from "../../types/audit";
+import { istDayStart } from "../../utils/marketHours";
 
 /**
  * PgAuditLogRepo — PostgreSQL-backed audit log repository.
@@ -82,12 +83,9 @@ export class PgAuditLogRepo {
     }
 
     async getToday(userId?: string): Promise<AuditLogEntry[]> {
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
-
         return this.query({
             userId,
-            fromDate: today,
+            fromDate: istDayStart(new Date()),
             limit: 500,
         });
     }

@@ -4,6 +4,7 @@ import type { BrokerOrderRequest } from "../types";
 import AngelOneBroker, { type AngelOneBrokerConfig } from "./AngelOneBroker";
 import type { AngelOneOrderBookEntry, SmartAPI } from "smartapi-javascript";
 import { getInstrumentMasterService } from "../services/InstrumentMasterService";
+import logger from "../utils/logger";
 
 const baseOrder: BrokerOrderRequest = {
   symbol: "RELIANCE",
@@ -47,6 +48,30 @@ describe("AngelOneBroker.connect", () => {
     const broker = brokerWith(credentials, async () => ({ status: true, data: { jwtToken: "jwt" } }));
     await broker.connect();
     assert.equal(broker.isConnected(), true);
+  });
+
+  it("keeps the one-time code out of the log", async () => {
+    const totpSecret = "JBSWY3DPEHPK3PXP";
+    const logged: unknown[] = [];
+    for (const level of ["debug", "info", "warn", "error"] as const) {
+      mock.method(logger, level, (...args: unknown[]) => void logged.push(args));
+    }
+    let code: string | undefined;
+    const broker = new AngelOneBroker({ ...credentials, totpSecret }, {
+      createClient: () => ({
+        generateSession: async (_id: string, _pin: string, totp?: string) => {
+          code = totp;
+          return { status: true, data: { jwtToken: "jwt" } };
+        },
+        setAccessToken: () => {},
+        setSessionExpiryHook: () => {},
+      }) as unknown as SmartAPI,
+      now: () => new Date(),
+    });
+    await broker.connect();
+    mock.restoreAll();
+    assert.match(code ?? "", /^\d{6}$/);
+    assert.equal(JSON.stringify(logged).includes(code!), false);
   });
 
   it("rejects and stays disconnected when the login fails", async () => {

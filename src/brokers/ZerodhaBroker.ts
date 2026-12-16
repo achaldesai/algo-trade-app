@@ -269,7 +269,8 @@ export class ZerodhaBroker implements BrokerClient {
       const redirectUrl = redirectRes.headers.location;
 
       if (!redirectUrl) {
-        throw new Error(`Redirect chain ended without request_token at ${currentUrl}`);
+        // Path only: the query carries the login session, and this is logged.
+        throw new Error(`Redirect chain ended without request_token at ${new URL(currentUrl).pathname}`);
       }
 
       try {
@@ -289,7 +290,7 @@ export class ZerodhaBroker implements BrokerClient {
         ? redirectUrl
         : `https://kite.zerodha.com${redirectUrl}`;
 
-      logger.debug({ redirect: i + 1, url: currentUrl }, "Following redirect");
+      logger.debug({ redirect: i + 1, path: new URL(currentUrl).pathname }, "Following redirect");
     }
 
     if (!requestToken) {
@@ -298,7 +299,7 @@ export class ZerodhaBroker implements BrokerClient {
 
     // 4. Generate final session
     const session = await this.kite.generateSession(requestToken, this.config.apiSecret);
-    logger.debug({ accessToken: session.access_token?.slice(0, 10) + "..." }, "Generated Zerodha access token");
+    logger.debug("Generated Zerodha access token");
 
     return session;
   }
