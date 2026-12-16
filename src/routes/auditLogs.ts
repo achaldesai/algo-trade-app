@@ -2,6 +2,7 @@ import { Router } from "express";
 import { getContainer } from "../util/getContainer";
 import type { AuditEventType, AuditLogQuery } from "../types/audit";
 import { adminAuthMiddleware } from "../middleware/adminAuth";
+import { istDayKey } from "../utils/marketHours";
 
 const router = Router();
 router.use(adminAuthMiddleware);
@@ -49,7 +50,7 @@ router.get("/today", async (req, res, next) => {
             data: {
                 entries: entries.map((e: { timestamp: Date }) => ({ ...e, timestamp: e.timestamp.toISOString() })),
                 count: entries.length,
-                date: new Date().toISOString().split("T")[0],
+                date: istDayKey(new Date()),
             },
         });
     } catch (error) {

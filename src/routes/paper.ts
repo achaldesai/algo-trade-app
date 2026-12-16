@@ -2,6 +2,7 @@ import { Router, type Request, type Response, type NextFunction } from "express"
 import env, { isPaperMode as isPaperModeFor } from "../config/env";
 import { getContainer } from "../util/getContainer";
 import logger from "../utils/logger";
+import { istDayKey, istDayStart } from "../utils/marketHours";
 import type {
     Trade,
     PortfolioPositionSnapshot,
@@ -46,10 +47,8 @@ router.get("/pnl", (req: Request, res: Response, next: NextFunction) => {
         const { portfolioService, marketDataService, userRepo } =
             getContainer(req);
 
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
-        const todayEnd = new Date(today);
-        todayEnd.setHours(23, 59, 59, 999);
+        const now = new Date();
+        const dayStart = istDayStart(now);
 
         const users = userRepo.listUsers();
         // If there are no registered users yet, fall back to SYSTEM_DEFAULT so
@@ -63,7 +62,7 @@ router.get("/pnl", (req: Request, res: Response, next: NextFunction) => {
 
         for (const userId of userIds) {
             allTrades.push(...portfolioService.listTrades(userId));
-            realizedPnL += portfolioService.getRealizedPnl(userId, today);
+            realizedPnL += portfolioService.getRealizedPnl(userId, dayStart);
 
             const snapshot = portfolioService.getSnapshot(userId);
             for (const pos of snapshot.positions) {
@@ -93,10 +92,7 @@ router.get("/pnl", (req: Request, res: Response, next: NextFunction) => {
             }
         }
 
-        const todaysTrades = allTrades.filter((t) => {
-            const ts = new Date(t.executedAt);
-            return ts >= today && ts <= todayEnd;
-        });
+        const todaysTrades = allTrades.filter((t) => t.executedAt >= dayStart);
 
         let unrealizedPnL = 0;
         const positions = Array.from(positionMap.values()).map((pos) => {
@@ -126,7 +122,7 @@ router.get("/pnl", (req: Request, res: Response, next: NextFunction) => {
         res.json({
             success: true,
             data: {
-                date: today.toISOString().split("T")[0],
+                date: istDayKey(now),
                 mode: {
                     paperTrading: env.paperTrading,
                     brokerProvider: env.brokerProvider,

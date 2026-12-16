@@ -68,6 +68,9 @@
   - "today" now starts at midnight IST, like the loss limit, instead of the server's midnight. The date shown was also a day behind on a server set to IST;
   - new `summary.dailyPnL` and `summary.maxDailyLoss` give the P&L the loss limit acts on, and the limit. The dashboard shows them as Today's P&L and says when the limit has halted trading. `realizedPnL`, `unrealizedPnL` and `totalPnL` mean what they did: the last two count from entry, so they could show a gain while today's loss had stopped trading.
 - **Risk settings**: changed limits apply at once instead of after a restart. Resetting them to defaults no longer clears a tripped breaker.
+- **Audit log**: entries were saved, but every query came back empty (`GET /api/audit-logs`, `/today`, `/symbol/:symbol`). They now return what was logged, newest first.
+- **"Today"** in the paper console and the audit log now starts at midnight IST, like the daily loss limit, instead of at the server's own midnight.
+- **Login secrets in logs**: at debug level, the Angel One login logged its one-time code, and the automated Zerodha login logged the start of the access token and login URLs with their session. None of these are logged any more.
 - **Stop-losses** stay armed for whatever didn't sell. They used to be deleted even when the order was rejected or only part-filled. The monitor checks what became of the first order before sending another, so it can't sell twice. Rejected orders are now reported as failures.
 - **Feed gaps**: trading resumes after a price gap only if the gap is what stopped it, not after STOP or panic sell.
 - **Live broker login**: a failed Zerodha or Angel One login no longer counts as connected. **The server now refuses to start in live mode without a valid login** (an expired access token included); use `PAPER_TRADING=true` to start without one. A failed automated Zerodha login no longer writes the request, password included, to the log.
