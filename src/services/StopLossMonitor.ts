@@ -6,6 +6,7 @@ import type TradingEngine from "./TradingEngine";
 import type { StopLossConfig } from "../db/repositories/StopLossRepo";
 import type { StopLossRepo } from "../db/repositories/StopLossRepo";
 import type { RiskManager } from "./RiskManager";
+import { fillSince } from "../utils/fills";
 import logger from "../utils/logger";
 import env from "../config/env";
 
@@ -19,7 +20,7 @@ export interface StopLossMonitorOptions {
     now?: () => number;
 }
 
-const STOP_LOSS_TAG = "STOP-LOSS";
+export const STOP_LOSS_TAG = "STOP-LOSS";
 
 /**
  * Pause after a sell that didn't fully fill, before sending another or asking
@@ -82,6 +83,9 @@ export class StopLossMonitor extends EventEmitter {
         this.riskManager = options.riskManager;
         this.brokerFactory = options.brokerFactory;
         this.now = options.now ?? Date.now;
+        // Not tied to start()/stop(): an order can fill after trading was
+        // stopped, and its stop must still cover exactly the shares held.
+        this.tradingEngine.on("trade-executed", this.handleTradeExecuted);
     }
 
     /**
@@ -121,6 +125,8 @@ export class StopLossMonitor extends EventEmitter {
      */
     private async processTradeUpdate(userId: string, trade: TradeFill): Promise<void> {
         if (trade.side === "BUY") {
+            // While stopped, existing stops follow the position but none are created.
+            if (!this.isMonitoring && !this.repository.get(userId, trade.symbol)) return;
             await this.onPositionOpened(userId, trade);
         } else {
             await this.onPositionReduced(userId, trade);
@@ -138,7 +144,6 @@ export class StopLossMonitor extends EventEmitter {
 
         this.isMonitoring = true;
         this.marketDataService.on("tick", this.handleTick);
-        this.tradingEngine.on("trade-executed", this.handleTradeExecuted);
         logger.info("StopLossMonitor started");
     }
 
@@ -150,7 +155,6 @@ export class StopLossMonitor extends EventEmitter {
 
         this.isMonitoring = false;
         this.marketDataService.off("tick", this.handleTick);
-        this.tradingEngine.off("trade-executed", this.handleTradeExecuted);
         logger.info("StopLossMonitor stopped");
     }
 
@@ -398,18 +402,12 @@ export class StopLossMonitor extends EventEmitter {
                 return;
             }
 
-            const quantity = status.filledQuantity - order.filledQuantity;
-            if (quantity > 0) {
-                const price = (status.averagePrice * status.filledQuantity - order.averagePrice * order.filledQuantity) / quantity;
-                await this.tradingEngine.recordFill(userId, request, {
-                    id: orderId,
-                    filledQuantity: quantity,
-                    averagePrice: Number(price.toFixed(4)),
-                    executedAt: new Date(),
-                });
+            const fill = fillSince(order, status);
+            if (fill) {
+                await this.tradingEngine.recordFill(userId, request, { id: orderId, executedAt: new Date(), ...fill });
                 order.filledQuantity = status.filledQuantity;
                 order.averagePrice = status.averagePrice;
-                await this.queueTradeUpdate(userId, { symbol: request.symbol, side: request.side, quantity, price });
+                await this.queueTradeUpdate(userId, { symbol: request.symbol, side: request.side, quantity: fill.filledQuantity, price: fill.averagePrice });
             }
             if (status.open) return;
 

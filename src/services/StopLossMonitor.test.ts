@@ -516,6 +516,7 @@ describe("StopLossMonitor when the sell doesn't fully fill", () => {
 
         return {
             monitor,
+            engine,
             events,
             orders: () => orders.map((o) => o.quantity),
             sold: () => ledger.map((t) => [t.side, t.quantity]),
@@ -577,6 +578,19 @@ describe("StopLossMonitor when the sell doesn't fully fill", () => {
         h.onOrder(() => h.monitor.stop());
         await h.tick(96);
         assert.strictEqual(h.armedFor(), 6);
+    });
+
+    it("keeps stops in step with fills that arrive while it is stopped", async () => {
+        const h = await harness([]);
+        h.monitor.stop(); // STOP or panic sell, with an order still out
+        const late = (side: "BUY" | "SELL", quantity: number) =>
+            h.engine.recordFill("u", { symbol: "INFY", side, quantity, type: "MARKET" }, { id: "late", filledQuantity: quantity, averagePrice: 100, executedAt: new Date() });
+        await late("SELL", 4);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.strictEqual(h.armedFor(), 6);
+        await late("BUY", 5);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.strictEqual(h.armedFor(), 11);
     });
 
     it("doesn't sell twice while the first order can still fill, and books the late fill", async () => {

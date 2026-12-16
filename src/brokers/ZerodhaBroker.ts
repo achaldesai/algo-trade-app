@@ -345,10 +345,10 @@ export class ZerodhaBroker implements BrokerClient {
   }
 
   private async resolveFill(orderId: string, order: BrokerOrderRequest): Promise<BrokerOrderExecution> {
-    const trades = await this.pollOrderTrades(orderId);
+    const trades = await this.pollOrderTrades(orderId, order.quantity);
 
     if (trades.length > 0) {
-      const { filledQuantity, averagePrice, executedAt } = this.summariseTrades(trades, order);
+      const { filledQuantity, averagePrice, executedAt } = this.summariseTrades(trades, order.price);
       return {
         id: orderId,
         request: order,
@@ -362,9 +362,7 @@ export class ZerodhaBroker implements BrokerClient {
     const kiteOrder = await this.getOrderRecord(orderId);
 
     if (kiteOrder) {
-      const filledQuantity =
-        typeof kiteOrder.filled_quantity === "number" ? kiteOrder.filled_quantity : 0;
-      const averagePrice = typeof kiteOrder.average_price === "number" ? kiteOrder.average_price : 0;
+      const { filledQuantity, averagePrice } = this.filledSoFar(kiteOrder, trades);
       const executedAt = this.resolveOrderExecutedAt(kiteOrder);
 
       return {
@@ -393,11 +391,17 @@ export class ZerodhaBroker implements BrokerClient {
     } satisfies BrokerOrderExecution;
   }
 
-  private async pollOrderTrades(orderId: string): Promise<KiteTrade[]> {
+  /**
+   * Trades of an order just placed. One order can fill in several, so keep
+   * asking until they cover the quantity or the attempts run out; what fills
+   * after that is followed up through getOrderStatus().
+   */
+  private async pollOrderTrades(orderId: string, quantity: number): Promise<KiteTrade[]> {
+    let trades: KiteTrade[] = [];
     for (let attempt = 1; attempt <= FILL_POLL_ATTEMPTS; attempt += 1) {
       try {
-        const trades = await this.kite!.getOrderTrades(orderId);
-        if (Array.isArray(trades) && trades.length > 0) {
+        trades = await this.getOrderTrades(orderId);
+        if (this.summariseTrades(trades).filledQuantity >= quantity) {
           return trades;
         }
       } catch (error) {
@@ -412,7 +416,26 @@ export class ZerodhaBroker implements BrokerClient {
       }
     }
 
-    return [];
+    return trades;
+  }
+
+  private async getOrderTrades(orderId: string): Promise<KiteTrade[]> {
+    const trades = await this.kite!.getOrderTrades(orderId);
+    return Array.isArray(trades) ? trades : [];
+  }
+
+  /**
+   * Quantity and average price an order has filled so far. Its trades come
+   * first: Kite documents the order's own average price for COMPLETE orders
+   * only. Shares without a known price are left out rather than booked at ₹0.
+   */
+  private filledSoFar(record: KiteOrder, trades: KiteTrade[]): { filledQuantity: number; averagePrice: number } {
+    const { filledQuantity, averagePrice } = this.summariseTrades(trades);
+    const recorded = record.filled_quantity ?? 0;
+    if (recorded > filledQuantity && record.average_price > 0) {
+      return { filledQuantity: recorded, averagePrice: record.average_price };
+    }
+    return { filledQuantity, averagePrice };
   }
 
   private async getOrderRecord(orderId: string): Promise<KiteOrder | undefined> {
@@ -438,10 +461,20 @@ export class ZerodhaBroker implements BrokerClient {
     if (!this.kiteSessionActive || !this.kite) return null;
     const record = await this.getOrderRecord(orderId);
     if (!record) return null;
+
+    let trades: KiteTrade[] = [];
+    try {
+      trades = await this.getOrderTrades(orderId);
+    } catch (error) {
+      logger.warn({ err: error, orderId }, "Failed to fetch Zerodha order trades");
+    }
+    const filled = this.filledSoFar(record, trades);
     return {
-      open: !TERMINAL_ORDER_STATUSES.includes(record.status?.toUpperCase()),
-      filledQuantity: record.filled_quantity ?? 0,
-      averagePrice: record.average_price ?? 0,
+      // Finished at the exchange but not all priced yet: ask again.
+      open:
+        !TERMINAL_ORDER_STATUSES.includes(record.status?.toUpperCase()) ||
+        filled.filledQuantity < (record.filled_quantity ?? 0),
+      ...filled,
     };
   }
 
@@ -586,11 +619,11 @@ export class ZerodhaBroker implements BrokerClient {
     };
   }
 
-  private summariseTrades(trades: KiteTrade[], order: BrokerOrderRequest) {
+  private summariseTrades(trades: KiteTrade[], fallbackPrice = 0) {
     if (!trades.length) {
       return {
         filledQuantity: 0,
-        averagePrice: order.price ?? 0,
+        averagePrice: fallbackPrice,
         executedAt: this.dependencies.now(),
       };
     }
@@ -608,7 +641,7 @@ export class ZerodhaBroker implements BrokerClient {
       { quantity: 0, notional: 0, lastTimestamp: this.dependencies.now() },
     );
 
-    const averagePrice = totals.quantity > 0 ? Number((totals.notional / totals.quantity).toFixed(4)) : order.price ?? 0;
+    const averagePrice = totals.quantity > 0 ? Number((totals.notional / totals.quantity).toFixed(4)) : fallbackPrice;
 
     return {
       filledQuantity: totals.quantity,

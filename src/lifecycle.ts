@@ -319,6 +319,9 @@ function buildPhases(app: Express): LifecyclePhase[] {
                 // Feed today's P&L to the daily loss limit
                 state.container.dailyLossMonitor.start();
 
+                // Book fills that arrive after an order call returned
+                state.container.openOrderMonitor.start();
+
                 // Start feed health monitor (fail-safe kill switch)
                 state.container.feedHealthMonitor.start();
                 logger.info("Feed health monitor started");
@@ -371,9 +374,10 @@ function buildPhases(app: Express): LifecyclePhase[] {
                 // Stop stop-loss monitor
                 state.container.stopLossMonitor.stop();
 
-                // Stop feed health and daily loss monitors
+                // Stop feed health, daily loss and open order monitors
                 state.container.feedHealthMonitor.stop();
                 state.container.dailyLossMonitor.stop();
+                state.container.openOrderMonitor.stop();
             },
         },
 

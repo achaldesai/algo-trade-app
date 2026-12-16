@@ -375,6 +375,51 @@ describe("ZerodhaBroker MARKET order fill resolution", () => {
   });
 });
 
+describe("ZerodhaBroker orders filled in several trades", () => {
+  const fill = (quantity: number, average_price: number) => ({ ...trade, quantity, filled: quantity, average_price }) as KiteTrade;
+  const brokerWith = async (tradesPerPoll: KiteTrade[][], history: unknown[] = []) => {
+    let poll = 0;
+    const stub = {
+      ...buildKiteStub().stub,
+      getOrderTrades: async () => tradesPerPoll[Math.min(poll++, tradesPerPoll.length - 1)],
+      getOrderHistory: async () => history,
+    } as unknown as Connect;
+    const broker = new ZerodhaBroker(
+      { apiKey: "key", accessToken: "access", defaultExchange: "NSE", product: "CNC" },
+      { dependencies: { createClient: () => stub, now: () => now } },
+    );
+    await broker.connect();
+    return broker;
+  };
+  const record = (status: string, filled_quantity: number, average_price: number) => ({ status, filled_quantity, average_price, order_timestamp: now });
+
+  it("waits for the remaining trades instead of returning the first", async () => {
+    const broker = await brokerWith([[fill(2, 100)], [fill(2, 100), fill(3, 110)]]);
+    const execution = await broker.placeOrder(baseOrder);
+    assert.deepEqual([execution.status, execution.filledQuantity, execution.averagePrice], ["FILLED", 5, 106]);
+  });
+
+  it("reports what filled when the rest doesn't follow in time", async () => {
+    const broker = await brokerWith([[fill(2, 100)]]);
+    const execution = await broker.placeOrder(baseOrder);
+    assert.deepEqual([execution.status, execution.filledQuantity, execution.averagePrice], ["PARTIALLY_FILLED", 2, 100]);
+  });
+
+  // Kite documents an order's own average_price for COMPLETE orders only.
+  it("prices a part-filled open order from its trades", async () => {
+    const broker = await brokerWith([[fill(1, 100), fill(3, 104)]], [record("OPEN", 4, 0)]);
+    assert.deepEqual(await broker.getOrderStatus("o1"), { open: true, filledQuantity: 4, averagePrice: 103 });
+  });
+
+  it("leaves out shares it has no price for, and says there is more to come", async () => {
+    const broker = await brokerWith([[fill(1, 100)]], [record("CANCELLED", 4, 0)]);
+    assert.deepEqual(await broker.getOrderStatus("o1"), { open: true, filledQuantity: 1, averagePrice: 100 });
+
+    const unpriced = await (await brokerWith([[]], [record("OPEN", 4, 0)])).placeOrder(baseOrder);
+    assert.deepEqual([unpriced.status, unpriced.filledQuantity], ["PARTIALLY_FILLED", 0]);
+  });
+});
+
 describe("ZerodhaBroker order status", () => {
   const brokerWith = async (orderHistory: unknown[] | Error) => {
     const stub = {

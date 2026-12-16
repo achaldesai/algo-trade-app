@@ -44,6 +44,7 @@ import { AutoTradingService } from "./services/AutoTradingService";
 import { TokenRefreshService } from "./services/TokenRefreshService";
 import FeedHealthMonitor from "./services/FeedHealthMonitor";
 import DailyLossMonitor from "./services/DailyLossMonitor";
+import OpenOrderMonitor from "./services/OpenOrderMonitor";
 
 // PostgreSQL & Redis (optional)
 import { PostgresManager } from "./db/postgres/PostgresManager";
@@ -96,6 +97,7 @@ export interface AppContainer {
   tokenRefreshService: TokenRefreshService;
   feedHealthMonitor: FeedHealthMonitor;
   dailyLossMonitor: DailyLossMonitor;
+  openOrderMonitor: OpenOrderMonitor;
 
   // Optional: PostgreSQL layer (available when DATABASE_URL is set)
   postgresManager?: PostgresManager;
@@ -273,6 +275,11 @@ export function createContainer(dbManager: DatabaseManager): AppContainer {
 
   const dailyLossMonitor = new DailyLossMonitor({ userRepo, portfolioService, riskManager });
 
+  const openOrderMonitor = new OpenOrderMonitor({
+    tradingEngine,
+    brokerFactory: (userId: string) => brokerFactory.getBroker(userId),
+  });
+
   // ── Audit & Observability ────────────────────────────────────────────────
 
   const auditLogService = new AuditLogService({
@@ -397,6 +404,7 @@ export function createContainer(dbManager: DatabaseManager): AppContainer {
     tokenRefreshService,
     feedHealthMonitor,
     dailyLossMonitor,
+    openOrderMonitor,
   };
 }
 
