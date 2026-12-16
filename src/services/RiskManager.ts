@@ -8,7 +8,6 @@ import { istDayKey } from "../utils/marketHours";
 
 export interface RiskLimits {
     maxDailyLoss: number;
-    maxDailyLossPercent: number;
     maxPositionSize: number;
     maxPositionSizePerSymbol?: number;
     maxOpenPositions: number;

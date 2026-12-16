@@ -36,7 +36,6 @@ describe("Daily loss limit, wired up", () => {
     userId = (await app.userRepo.createUser({ username: "alice", passwordHash: "x", role: "ADMIN" })).id;
     await app.settingsRepo.saveRiskLimits(userId, {
       maxDailyLoss: 1000,
-      maxDailyLossPercent: 2,
       maxPositionSize: 100_000,
       maxOpenPositions: 5,
       stopLossPercent: 3,

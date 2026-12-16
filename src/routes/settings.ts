@@ -37,7 +37,6 @@ router.post("/", async (req, res, next) => {
         const newLimits: RiskLimits = {
             ...currentLimits,
             maxDailyLoss: updates.maxDailyLoss ?? currentLimits.maxDailyLoss,
-            maxDailyLossPercent: updates.maxDailyLossPercent ?? currentLimits.maxDailyLossPercent,
             maxPositionSize: updates.maxPositionSize ?? currentLimits.maxPositionSize,
             maxOpenPositions: updates.maxOpenPositions ?? currentLimits.maxOpenPositions,
             stopLossPercent: updates.stopLossPercent ?? currentLimits.stopLossPercent,

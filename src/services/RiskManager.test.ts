@@ -15,7 +15,6 @@ describe("RiskManager", () => {
 
     const defaultLimits: RiskLimits = {
         maxDailyLoss: 1000,
-        maxDailyLossPercent: 2,
         maxPositionSize: 5000,
         maxOpenPositions: 3,
         stopLossPercent: 1.5,
@@ -305,7 +304,6 @@ describe("RiskManager", () => {
 describe("RiskManager with a real SettingsRepo", { timeout: 10_000 }, () => {
     const defaults: RiskLimits = {
         maxDailyLoss: 1000,
-        maxDailyLossPercent: 2,
         maxPositionSize: 5000,
         maxOpenPositions: 3,
         stopLossPercent: 1.5,

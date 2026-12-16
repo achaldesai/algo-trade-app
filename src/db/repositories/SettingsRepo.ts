@@ -8,7 +8,6 @@ import logger from "../../utils/logger";
 
 export interface RiskLimits {
     maxDailyLoss: number;
-    maxDailyLossPercent: number;
     maxPositionSize: number;
     maxPositionSizePerSymbol?: number;
     maxOpenPositions: number;
@@ -63,7 +62,9 @@ export class SettingsRepo extends EventEmitter {
                 // Trim to tolerate legacy keys accidentally stored with trailing spaces.
                 const userId = key.slice("riskLimits:".length).trim();
                 if (userId) {
-                    this.cache.set(userId, { ...this.defaults, ...value });
+                    // Retired setting, still in records saved by older versions.
+                    const { maxDailyLossPercent: _retired, ...limits } = value as RiskLimits & { maxDailyLossPercent?: number };
+                    this.cache.set(userId, { ...this.defaults, ...limits });
                 }
             } else if (typeof key === "string" && key.startsWith(PAPER_CASH_PREFIX)) {
                 const amount = (value as PaperCashRecord).amount;

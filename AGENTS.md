@@ -167,7 +167,7 @@ Grouped roughly by purpose. See `src/config/env.ts` for defaults and `validateEn
 
 **Storage**: `PORTFOLIO_BACKEND` (`lmdb` / `file`), `PORTFOLIO_STORE`, `DATABASE_URL`, `POSTGRES_POOL_MIN`/`MAX`, `REDIS_URL`, `BACKUP_INTERVAL_HOURS`. Under Docker Compose, `POSTGRES_PASSWORD` and `REDIS_PASSWORD` are required and the URLs are derived from them; Postgres/Redis ports are not published on the host.
 
-**Auth & risk**: `ADMIN_API_KEY` (required in prod; signs user JWTs and gates admin endpoints), `MAX_DAILY_LOSS`, `MAX_DAILY_LOSS_PERCENT`, `MAX_POSITION_SIZE`, `MAX_POSITION_SIZE_PER_SYMBOL`, `MAX_OPEN_POSITIONS`, `STOP_LOSS_PERCENT`, `DEFAULT_TRAILING_STOP_PERCENT`.
+**Auth & risk**: `ADMIN_API_KEY` (required in prod; signs user JWTs and gates admin endpoints), `MAX_DAILY_LOSS`, `MAX_POSITION_SIZE`, `MAX_POSITION_SIZE_PER_SYMBOL`, `MAX_OPEN_POSITIONS`, `STOP_LOSS_PERCENT`, `DEFAULT_TRAILING_STOP_PERCENT`.
 
 **Notifications**: `DISCORD_WEBHOOK_URL`, `WEBHOOK_URL`, `NOTIFICATIONS_ENABLED`, `DISCORD_BOT_TOKEN` (Discord bot for `!dashboard` tunnel via Cloudflare Quick Tunnels).
 
