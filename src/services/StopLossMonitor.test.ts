@@ -38,6 +38,10 @@ class MockTradingEngine extends EventEmitter {
         return this.activeBroker;
     }
 
+    hasOpenSell() {
+        return false;
+    }
+
     async executeSignal(_userId: string, _broker: unknown, signal: { requestedOrders: BrokerOrderRequest[] }) {
         return {
             signal,
@@ -515,6 +519,7 @@ describe("StopLossMonitor when the sell doesn't fully fill", () => {
 
         return {
             monitor,
+            engine,
             events,
             orders: () => orders.map((o) => o.quantity),
             sold: () => ledger.map((t) => [t.side, t.quantity]),
@@ -578,6 +583,19 @@ describe("StopLossMonitor when the sell doesn't fully fill", () => {
         assert.strictEqual(h.armedFor(), 6);
     });
 
+    it("keeps stops in step with fills that arrive while it is stopped", async () => {
+        const h = await harness([]);
+        h.monitor.stop(); // STOP or panic sell, with an order still out
+        const late = (side: "BUY" | "SELL", quantity: number) =>
+            h.engine.recordFill("u", { symbol: "INFY", side, quantity, type: "MARKET" }, { id: "late", filledQuantity: quantity, averagePrice: 100, executedAt: new Date() });
+        await late("SELL", 4);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.strictEqual(h.armedFor(), 6);
+        await late("BUY", 5);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.strictEqual(h.armedFor(), 11);
+    });
+
     it("doesn't sell twice while the first order can still fill, and books the late fill", async () => {
         const h = await harness(
             [{ status: "PARTIALLY_FILLED", filledQuantity: 4 }],
@@ -614,6 +632,15 @@ describe("StopLossMonitor when the sell doesn't fully fill", () => {
         await h.tick(94, RETRY);
         assert.deepStrictEqual(h.orders(), [10]);
         assert.strictEqual(h.armedFor(), 10);
+        h.monitor.stop();
+    });
+
+    it("can fire again the next day even if it never learned how the first order ended", async () => {
+        const h = await harness([{ status: "PARTIALLY_FILLED", filledQuantity: 0 }, { status: "FILLED", filledQuantity: 10 }]);
+        await h.tick(96);
+        await h.tick(95, 24 * 3600_000); // orders are valid for the day only
+        assert.deepStrictEqual(h.orders(), [10, 10]);
+        assert.strictEqual(h.armedFor(), undefined);
         h.monitor.stop();
     });
 });

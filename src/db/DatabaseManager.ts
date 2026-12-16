@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { open, type Database, type RootDatabase } from "lmdb";
-import type { TradeSide } from "../types";
+import type { TradeSide, BrokerOrderRequest } from "../types";
 import type { AuditEventType } from "../types/audit";
 import logger from "../utils/logger";
 
@@ -117,6 +117,17 @@ export interface BacktestRecord {
     [key: string]: unknown;
 }
 
+/** An order that may still fill, with the part already in the ledger. */
+export interface OpenOrderRecord {
+    orderId: string;
+    userId: string;
+    request: BrokerOrderRequest;
+    filledQuantity: number;
+    averagePrice: number;
+    /** IST day it was placed. Orders are valid for that day only. */
+    day: string;
+}
+
 // ─── Named Database Handles ────────────────────────────────────────────────────
 
 export interface DatabaseHandles {
@@ -129,6 +140,7 @@ export interface DatabaseHandles {
     users: Database<UserRecord, string>;
     strategyConfigs: Database<StrategyConfigRecord, string>;
     backtests: Database<BacktestRecord, string>;
+    openOrders: Database<OpenOrderRecord, string>;
 }
 
 // ─── Transaction Context ───────────────────────────────────────────────────────
@@ -148,6 +160,7 @@ export interface TransactionContext {
     readonly users: Database<UserRecord, string>;
     readonly strategyConfigs: Database<StrategyConfigRecord, string>;
     readonly backtests: Database<BacktestRecord, string>;
+    readonly openOrders: Database<OpenOrderRecord, string>;
 }
 
 // ─── Database Manager ──────────────────────────────────────────────────────────
@@ -192,7 +205,7 @@ export class DatabaseManager {
         this.root = open({
             path: this.storePath,
             compression: true,
-            // LMDB default maxDbs is 12 which is enough for our 9 named DBs
+            // LMDB default maxDbs is 12 which is enough for our 10 named DBs
         });
 
         this._handles = {
@@ -230,6 +243,10 @@ export class DatabaseManager {
             }),
             backtests: this.root.openDB<BacktestRecord, string>({
                 name: "backtests",
+                encoding: "json",
+            }),
+            openOrders: this.root.openDB<OpenOrderRecord, string>({
+                name: "open-orders",
                 encoding: "json",
             }),
         };
@@ -308,6 +325,7 @@ export class DatabaseManager {
             users: handles.users,
             strategyConfigs: handles.strategyConfigs,
             backtests: handles.backtests,
+            openOrders: handles.openOrders,
         };
 
         // lmdb's `transaction()` supports async functions.

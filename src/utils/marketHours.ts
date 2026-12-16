@@ -15,6 +15,22 @@ export function istDayStart(date: Date): Date {
     return new Date(`${istDayKey(date)}T00:00:00+05:30`);
 }
 
+function nextIstHour(now: Date, hour: number): Date {
+    const hourMs = 60 * 60 * 1000;
+    const today = new Date(istDayStart(now).getTime() + hour * hourMs);
+    return today > now ? today : new Date(today.getTime() + 24 * hourMs);
+}
+
+/** When a Kite access token obtained at `now` expires: the next 6 AM IST. */
+export function nextKiteTokenExpiry(now: Date): Date {
+    return nextIstHour(now, 6);
+}
+
+/** When an Angel One session started at `now` expires: the next 5 AM IST. */
+export function nextAngelOneTokenExpiry(now: Date): Date {
+    return nextIstHour(now, 5);
+}
+
 /**
  * Return true if `date` falls within NSE market hours on a weekday.
  * Market hours: Monday–Friday, 09:15–15:30 IST (both endpoints inclusive).

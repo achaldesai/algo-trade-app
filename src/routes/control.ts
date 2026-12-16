@@ -78,7 +78,7 @@ router.post("/panic-sell", async (req, res, next) => {
 
         logger.warn("🚨 PANIC SELL TRIGGERED 🚨");
 
-        const { tradingLoopService, stopLossMonitor, tradingEngine, userRepo, stopLossRepo, autoTradingService } = getContainer(req);
+        const { tradingLoopService, stopLossMonitor, tradingEngine, userRepo, stopLossRepo, autoTradingService, openOrderMonitor } = getContainer(req);
 
         // Stop loop and monitor first, and keep them stopped until START.
         autoTradingService.markManualStop();
@@ -96,6 +96,8 @@ router.post("/panic-sell", async (req, res, next) => {
 
         for (const user of userRepo.listUsers()) {
             try {
+                // A strategy's sell still out could sell the same shares again.
+                await openOrderMonitor.cancelSells(user.id);
                 const result = await tradingEngine.sellAllPositions(user.id);
                 openPositions += result.openPositions;
                 closedCount += result.closed.length;

@@ -9,6 +9,7 @@ import type {
 
 export type { AuditLogEntry, AuditLogQuery, AuditEventType } from "../../types/audit";
 import logger from "../../utils/logger";
+import { istDayStart } from "../../utils/marketHours";
 
 // ─── Repository ──────────────────────────────────────────────────────────────
 
@@ -49,15 +50,17 @@ export class AuditLogRepo {
         const limit = query.limit ?? 100;
         const offset = query.offset ?? 0;
 
-        const startKey = query.fromDate?.toISOString() ?? "";
-        const endKey = query.toDate?.toISOString() ?? "\uffff";
+        // Keys are `<timestamp>-<id>`, so every key at a timestamp sorts after it.
+        const oldestKey = query.fromDate?.toISOString() ?? "";
+        const newestKey = `${query.toDate?.toISOString() ?? ""}\uffff`;
 
         let count = 0;
         let skipped = 0;
 
         for (const { value } of auditLogs.getRange({
-            start: startKey,
-            end: endKey,
+            // Backwards, a range starts at its highest key.
+            start: newestKey,
+            end: oldestKey,
             reverse: true,
         })) {
             // Apply filters
@@ -88,15 +91,12 @@ export class AuditLogRepo {
     }
 
     /**
-     * Get all entries from today.
+     * Get all entries since midnight IST.
      */
     getToday(userId?: string): AuditLogEntry[] {
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
-
         return this.query({
             userId,
-            fromDate: today,
+            fromDate: istDayStart(new Date()),
             limit: 500,
         });
     }

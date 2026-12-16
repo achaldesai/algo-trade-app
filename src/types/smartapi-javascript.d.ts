@@ -85,6 +85,9 @@ declare module "smartapi-javascript" {
 
     setAccessToken(token: string): void;
 
+    /** Called when a request fails because the token is no longer valid (AG8001). */
+    setSessionExpiryHook(hook: () => void): void;
+
     logOut(): Promise<SmartAPIResponse>;
 
     getPosition(): Promise<SmartAPIResponse<AngelOnePosition[]>>;

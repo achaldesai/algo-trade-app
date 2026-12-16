@@ -22,7 +22,7 @@ export interface AngelOneBrokerConfig {
   productType: string; // DELIVERY, INTRADAY, MARGIN, etc.
 }
 
-interface AngelOneBrokerDependencies {
+export interface AngelOneBrokerDependencies {
   createClient: (apiKey: string) => typeof SmartAPI.prototype;
   now: () => Date;
 }
@@ -76,6 +76,12 @@ export class AngelOneBroker implements BrokerClient {
 
     try {
       this.smartApi = this.dependencies.createClient(this.config.apiKey);
+      // Angel One no longer accepts the token. This broker can't trade any
+      // more; BrokerFactory makes a new one.
+      this.smartApi.setSessionExpiryHook(() => {
+        this.connected = false;
+        this.authenticated = false;
+      });
       await this.authenticate();
       this.connected = true;
       logger.info({ broker: this.name }, "Angel One broker connected successfully");
@@ -254,8 +260,6 @@ export class AngelOneBroker implements BrokerClient {
       const totp = this.config.totpSecret
         ? this.generateTOTP(this.config.totpSecret)
         : undefined;
-
-      logger.debug({ totp }, "Generate TOTP result.");
 
       const response = await this.smartApi.generateSession(
         this.config.clientId,

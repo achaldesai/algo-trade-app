@@ -69,12 +69,20 @@
   - "today" now starts at midnight IST, like the loss limit, instead of the server's midnight. The date shown was also a day behind on a server set to IST;
   - new `summary.dailyPnL` and `summary.maxDailyLoss` give the P&L the loss limit acts on, and the limit. The dashboard shows them as Today's P&L and says when the limit has halted trading. `realizedPnL`, `unrealizedPnL` and `totalPnL` mean what they did: the last two count from entry, so they could show a gain while today's loss had stopped trading.
 - **Risk settings**: changed limits apply at once instead of after a restart. Resetting them to defaults no longer clears a tripped breaker.
+- **Audit log**: entries were saved, but every query came back empty (`GET /api/audit-logs`, `/today`, `/symbol/:symbol`). They now return what was logged, newest first.
+- **"Today"** in the paper console and the audit log now starts at midnight IST, like the daily loss limit, instead of at the server's own midnight.
+- **Login secrets in logs**: at debug level, the Angel One login logged its one-time code, and the automated Zerodha login logged the start of the access token and login URLs with their session. None of these are logged any more.
 - **Stop-losses** stay armed for whatever didn't sell. They used to be deleted even when the order was rejected or only part-filled. The monitor checks what became of the first order before sending another, so it can't sell twice. Rejected orders are now reported as failures.
 - **Feed gaps**: trading resumes after a price gap only if the gap is what stopped it, not after STOP or panic sell.
 - **Live broker login**: a failed Zerodha or Angel One login no longer counts as connected. **The server now refuses to start in live mode without a valid login** (an expired access token included); use `PAPER_TRADING=true` to start without one. A failed automated Zerodha login no longer writes the request, password included, to the log.
+- **Zerodha order tags**: stop-loss and panic-sell orders carried tags longer than Kite's documented 20 characters, and every tag had a hyphen, which Kite's rule also excludes. Kite may have rejected those orders. Tags are now shortened to fit.
+- **Late fills**: an order filled in several trades, or more than about 1.5 seconds after it was placed, was only partly recorded, so the automatic stop-loss could cover fewer shares than the account holds. Buys, strategy sells and panic sells are now followed up until they finish, and each part is recorded at its own price. Panic sells now also appear in the audit log and notifications. Orders still open when the server stops are picked up again when it starts.
+- **Double sells**: a stop-loss could fire while a strategy's sell of the same stock was still open, and both could fill. Only one sell per stock can be open now. The stop-loss calls the other one off, sells what it left, and waits if it can't be called off. Panic sell calls open sells off too.
+- **New Zerodha login**: orders use a new login at once, and log in again after Kite's daily 6 AM expiry if they can. They used to keep the old token until a restart. Logging out also stops orders on that login. Angel One sessions are renewed the same way after their 5 AM expiry.
 
 ### Known limitations (beta)
 - A tripped circuit breaker can't be cleared by hand before midnight IST, and it blocks strategy sells as well as buys. Stop-losses and panic sell still work.
+- An order placed in the second or two before the server crashes may not be followed up. The position check that runs at startup flags any difference (`GET /api/reconciliation/status`).
 - Backtests use daily bars only, since the historical providers have no intraday data. With the default fixed share count, backtests are usually far less invested than buy-and-hold (see `exposurePct`); use percent sizing to compare fairly.
 - Daily strategies trade at 15:15 IST at the latest price. Holidays are inferred from the absence of ticks, not from an exchange calendar.
 - Angel One is used for market data only; live orders route through Zerodha.

@@ -112,6 +112,7 @@ describe("Container", () => {
       "tokenRefreshService",
       "feedHealthMonitor",
       "dailyLossMonitor",
+      "openOrderMonitor",
     ];
 
     for (const key of expectedKeys) {

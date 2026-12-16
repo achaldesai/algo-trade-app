@@ -22,6 +22,7 @@ import type {
   TransactionType,
 } from "kiteconnect/types/connect";
 import logger from "../utils/logger";
+import { nextKiteTokenExpiry } from "../utils/marketHours";
 import env from "../config/env";
 import type { TokenRepo } from "../db/repositories/TokenRepo";
 import type { ZerodhaTokenData } from "../types/tokens";
@@ -35,7 +36,7 @@ export interface ZerodhaBrokerConfig {
   product: string;
 }
 
-interface ZerodhaBrokerDependencies {
+export interface ZerodhaBrokerDependencies {
   createClient: (apiKey: string) => Connect;
   now: () => Date;
 }
@@ -51,6 +52,17 @@ const TERMINAL_ORDER_STATUSES = ["COMPLETE", "REJECTED", "CANCELLED"];
 
 const FILL_POLL_ATTEMPTS = 5;
 const FILL_POLL_DELAY_MS = 300;
+
+const MAX_TAG_LENGTH = 20;
+
+/**
+ * Kite takes alphanumeric tags of up to 20 characters. The app's own tags are
+ * longer and hyphenated ("STOP-LOSS-<ms>"), so shorten the copy we send; the
+ * end goes first, which keeps the part that says what the order was for.
+ */
+function toKiteTag(tag?: string): string | undefined {
+  return tag?.replace(/[^a-z0-9]/gi, "").slice(0, MAX_TAG_LENGTH) || undefined;
+}
 
 export class ZerodhaBroker implements BrokerClient {
   public readonly name = "zerodha";
@@ -95,6 +107,13 @@ export class ZerodhaBroker implements BrokerClient {
 
     try {
       this.kite = this.dependencies.createClient(this.config.apiKey);
+      // Called on any TokenException: the token expired, or was replaced by a
+      // login elsewhere. This broker can't trade any more; BrokerFactory makes
+      // a new one.
+      this.kite.setSessionExpiryHook(() => {
+        this.connected = false;
+        this.kiteSessionActive = false;
+      });
       await this.establishSession(this.kite);
       this.kiteSessionActive = true;
       this.connected = true;
@@ -150,16 +169,9 @@ export class ZerodhaBroker implements BrokerClient {
   private async saveAutomatedToken(accessToken: string): Promise<void> {
     if (!this.tokenRepo) return;
 
-    const now = new Date();
-    const expiryDate = new Date(now);
-    expiryDate.setUTCHours(0, 30, 0, 0); // 6 AM IST = 00:30 UTC
-    if (expiryDate <= now) {
-      expiryDate.setDate(expiryDate.getDate() + 1);
-    }
-
     const tokenData: ZerodhaTokenData = {
       accessToken,
-      expiresAt: expiryDate.toISOString(),
+      expiresAt: nextKiteTokenExpiry(new Date()).toISOString(),
       userId: env.zerodhaUserId,
       apiKey: this.config.apiKey,
     };
@@ -257,7 +269,8 @@ export class ZerodhaBroker implements BrokerClient {
       const redirectUrl = redirectRes.headers.location;
 
       if (!redirectUrl) {
-        throw new Error(`Redirect chain ended without request_token at ${currentUrl}`);
+        // Path only: the query carries the login session, and this is logged.
+        throw new Error(`Redirect chain ended without request_token at ${new URL(currentUrl).pathname}`);
       }
 
       try {
@@ -277,7 +290,7 @@ export class ZerodhaBroker implements BrokerClient {
         ? redirectUrl
         : `https://kite.zerodha.com${redirectUrl}`;
 
-      logger.debug({ redirect: i + 1, url: currentUrl }, "Following redirect");
+      logger.debug({ redirect: i + 1, path: new URL(currentUrl).pathname }, "Following redirect");
     }
 
     if (!requestToken) {
@@ -286,7 +299,7 @@ export class ZerodhaBroker implements BrokerClient {
 
     // 4. Generate final session
     const session = await this.kite.generateSession(requestToken, this.config.apiSecret);
-    logger.debug({ accessToken: session.access_token?.slice(0, 10) + "..." }, "Generated Zerodha access token");
+    logger.debug("Generated Zerodha access token");
 
     return session;
   }
@@ -334,10 +347,10 @@ export class ZerodhaBroker implements BrokerClient {
   }
 
   private async resolveFill(orderId: string, order: BrokerOrderRequest): Promise<BrokerOrderExecution> {
-    const trades = await this.pollOrderTrades(orderId);
+    const trades = await this.pollOrderTrades(orderId, order.quantity);
 
     if (trades.length > 0) {
-      const { filledQuantity, averagePrice, executedAt } = this.summariseTrades(trades, order);
+      const { filledQuantity, averagePrice, executedAt } = this.summariseTrades(trades, order.price);
       return {
         id: orderId,
         request: order,
@@ -351,15 +364,16 @@ export class ZerodhaBroker implements BrokerClient {
     const kiteOrder = await this.getOrderRecord(orderId);
 
     if (kiteOrder) {
-      const filledQuantity =
-        typeof kiteOrder.filled_quantity === "number" ? kiteOrder.filled_quantity : 0;
-      const averagePrice = typeof kiteOrder.average_price === "number" ? kiteOrder.average_price : 0;
+      const { filledQuantity, averagePrice } = this.filledSoFar(kiteOrder, trades);
       const executedAt = this.resolveOrderExecutedAt(kiteOrder);
+      // Shares that traded but have no price yet are still to be booked, so the
+      // order isn't finished for us, whatever Kite's status says.
+      const unpriced = (kiteOrder.filled_quantity ?? 0) > filledQuantity;
 
       return {
         id: orderId,
         request: order,
-        status: this.resolveStatus(filledQuantity, order.quantity, kiteOrder.status),
+        status: unpriced ? "PARTIALLY_FILLED" : this.resolveStatus(filledQuantity, order.quantity, kiteOrder.status),
         filledQuantity,
         averagePrice,
         executedAt,
@@ -382,11 +396,17 @@ export class ZerodhaBroker implements BrokerClient {
     } satisfies BrokerOrderExecution;
   }
 
-  private async pollOrderTrades(orderId: string): Promise<KiteTrade[]> {
+  /**
+   * Trades of an order just placed. One order can fill in several, so keep
+   * asking until they cover the quantity or the attempts run out; what fills
+   * after that is followed up through getOrderStatus().
+   */
+  private async pollOrderTrades(orderId: string, quantity: number): Promise<KiteTrade[]> {
+    let trades: KiteTrade[] = [];
     for (let attempt = 1; attempt <= FILL_POLL_ATTEMPTS; attempt += 1) {
       try {
-        const trades = await this.kite!.getOrderTrades(orderId);
-        if (Array.isArray(trades) && trades.length > 0) {
+        trades = await this.getOrderTrades(orderId);
+        if (this.summariseTrades(trades).filledQuantity >= quantity) {
           return trades;
         }
       } catch (error) {
@@ -401,7 +421,26 @@ export class ZerodhaBroker implements BrokerClient {
       }
     }
 
-    return [];
+    return trades;
+  }
+
+  private async getOrderTrades(orderId: string): Promise<KiteTrade[]> {
+    const trades = await this.kite!.getOrderTrades(orderId);
+    return Array.isArray(trades) ? trades : [];
+  }
+
+  /**
+   * Quantity and average price an order has filled so far. Its trades come
+   * first: Kite documents the order's own average price for COMPLETE orders
+   * only. Shares without a known price are left out rather than booked at ₹0.
+   */
+  private filledSoFar(record: KiteOrder, trades: KiteTrade[]): { filledQuantity: number; averagePrice: number } {
+    const { filledQuantity, averagePrice } = this.summariseTrades(trades);
+    const recorded = record.filled_quantity ?? 0;
+    if (recorded > filledQuantity && record.average_price > 0) {
+      return { filledQuantity: recorded, averagePrice: record.average_price };
+    }
+    return { filledQuantity, averagePrice };
   }
 
   private async getOrderRecord(orderId: string): Promise<KiteOrder | undefined> {
@@ -427,10 +466,20 @@ export class ZerodhaBroker implements BrokerClient {
     if (!this.kiteSessionActive || !this.kite) return null;
     const record = await this.getOrderRecord(orderId);
     if (!record) return null;
+
+    let trades: KiteTrade[] = [];
+    try {
+      trades = await this.getOrderTrades(orderId);
+    } catch (error) {
+      logger.warn({ err: error, orderId }, "Failed to fetch Zerodha order trades");
+    }
+    const filled = this.filledSoFar(record, trades);
     return {
-      open: !TERMINAL_ORDER_STATUSES.includes(record.status?.toUpperCase()),
-      filledQuantity: record.filled_quantity ?? 0,
-      averagePrice: record.average_price ?? 0,
+      // Finished at the exchange but not all priced yet: ask again.
+      open:
+        !TERMINAL_ORDER_STATUSES.includes(record.status?.toUpperCase()) ||
+        filled.filledQuantity < (record.filled_quantity ?? 0),
+      ...filled,
     };
   }
 
@@ -571,15 +620,15 @@ export class ZerodhaBroker implements BrokerClient {
       order_type: orderType,
       validity,
       price: order.price,
-      tag: order.tag,
+      tag: toKiteTag(order.tag),
     };
   }
 
-  private summariseTrades(trades: KiteTrade[], order: BrokerOrderRequest) {
+  private summariseTrades(trades: KiteTrade[], fallbackPrice = 0) {
     if (!trades.length) {
       return {
         filledQuantity: 0,
-        averagePrice: order.price ?? 0,
+        averagePrice: fallbackPrice,
         executedAt: this.dependencies.now(),
       };
     }
@@ -597,7 +646,7 @@ export class ZerodhaBroker implements BrokerClient {
       { quantity: 0, notional: 0, lastTimestamp: this.dependencies.now() },
     );
 
-    const averagePrice = totals.quantity > 0 ? Number((totals.notional / totals.quantity).toFixed(4)) : order.price ?? 0;
+    const averagePrice = totals.quantity > 0 ? Number((totals.notional / totals.quantity).toFixed(4)) : fallbackPrice;
 
     return {
       filledQuantity: totals.quantity,
