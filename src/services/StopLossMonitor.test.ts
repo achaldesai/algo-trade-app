@@ -5,9 +5,12 @@ import { StopLossMonitor } from "./StopLossMonitor";
 import type { StopLossConfig } from "../db/repositories/StopLossRepo";
 import type { StopLossRepo } from "../db/repositories/StopLossRepo";
 import type MarketDataService from "./MarketDataService";
-import type TradingEngine from "./TradingEngine";
+import TradingEngine from "./TradingEngine";
 import type { RiskManager } from "./RiskManager";
-import type { MarketTick, Trade } from "../types";
+import type PortfolioService from "./PortfolioService";
+import type BrokerClient from "../brokers/BrokerClient";
+import type { BrokerOrderStatus } from "../brokers/BrokerClient";
+import type { BrokerOrderExecution, BrokerOrderRequest, MarketTick, Trade } from "../types";
 
 // Mock implementations
 class MockMarketDataService extends EventEmitter {
@@ -35,15 +38,15 @@ class MockTradingEngine extends EventEmitter {
         return this.activeBroker;
     }
 
-    async executeSignal(_userId: string, _broker: unknown, signal: unknown) {
+    async executeSignal(_userId: string, _broker: unknown, signal: { requestedOrders: BrokerOrderRequest[] }) {
         return {
             signal,
             executions: [
                 {
                     id: "mock-exec-1",
-                    request: {},
+                    request: signal.requestedOrders[0],
                     status: "FILLED",
-                    filledQuantity: 10,
+                    filledQuantity: signal.requestedOrders[0].quantity,
                     averagePrice: 95,
                     executedAt: new Date(),
                 },
@@ -449,5 +452,169 @@ describe("StopLossMonitor", () => {
             await new Promise(resolve => setTimeout(resolve, 50));
             assert.strictEqual(monitor.get("test-user", "SBI"), undefined, "Should be sold");
         });
+    });
+});
+
+// The real TradingEngine with a scripted broker: what matters here is how the
+// monitor, the engine's trade events and the broker's answers fit together.
+describe("StopLossMonitor when the sell doesn't fully fill", () => {
+    type Fill = Pick<BrokerOrderExecution, "status" | "filledQuantity"> | Error;
+
+    const harness = async (fills: Fill[], statuses: Array<BrokerOrderStatus | null> = []) => {
+        let clock = 0;
+        const orders: BrokerOrderRequest[] = [];
+        const ledger: Trade[] = [];
+        const events: string[] = [];
+        let duringOrder = () => { };
+
+        const broker = {
+            name: "scripted",
+            isConnected: () => true,
+            placeOrder: async (order: BrokerOrderRequest) => {
+                orders.push(order);
+                duringOrder();
+                const fill = fills.shift();
+                if (!fill) throw new Error("unexpected order");
+                if (fill instanceof Error) throw fill;
+                return { id: `order-${orders.length}`, request: order, averagePrice: 96, executedAt: new Date(), ...fill };
+            },
+            getOrderStatus: async () => statuses.shift() ?? null,
+        } as unknown as BrokerClient;
+
+        const marketData = new MockMarketDataService();
+        const riskManager = {
+            ...new MockRiskManager(),
+            getStatus: new MockRiskManager().getStatus,
+            checkOrderAllowed: () => ({ allowed: true }),
+            recordExecution: () => { },
+            updatePnL: async () => { },
+        } as unknown as RiskManager;
+        const engine = new TradingEngine({
+            brokerFactory: async () => broker,
+            portfolioService: {
+                getSnapshot: () => ({ generatedAt: new Date(), positions: [], totalTrades: 0 }),
+                getDailyPnl: () => ({ realized: 0, unrealized: 0 }),
+                recordExternalTrade: async (_userId: string, trade: Trade) => void ledger.push(trade),
+            } as unknown as PortfolioService,
+            marketData: Object.assign(marketData, { getTick: () => undefined }) as unknown as MarketDataService,
+            riskManager,
+        });
+        const repository = new MockStopLossRepository();
+        const monitor = new StopLossMonitor({
+            marketDataService: marketData as unknown as MarketDataService,
+            tradingEngine: engine,
+            stopLossRepository: repository as unknown as StopLossRepo,
+            riskManager,
+            brokerFactory: async () => broker,
+            now: () => clock,
+        });
+        engine.on("trade-failed", () => events.push("trade-failed"));
+        monitor.on("stop-loss-executed", () => events.push("executed"));
+        monitor.on("stop-loss-failed", () => events.push("failed"));
+        monitor.start();
+        await monitor.setStopLoss("u", "INFY", { entryPrice: 100, quantity: 10 }); // stop at 97
+
+        return {
+            monitor,
+            events,
+            orders: () => orders.map((o) => o.quantity),
+            sold: () => ledger.map((t) => [t.side, t.quantity]),
+            armedFor: () => monitor.get("u", "INFY")?.quantity,
+            onOrder: (fn: () => void) => { duringOrder = fn; },
+            tick: async (price: number, afterMs = 0) => {
+                clock += afterMs;
+                await (monitor as unknown as { handleTick: (t: MarketTick) => Promise<void> })
+                    .handleTick({ symbol: "INFY", price, volume: 1, timestamp: new Date() });
+            },
+        };
+    };
+    const RETRY = 10_000;
+
+    it("removes the stop once the whole quantity is sold", async () => {
+        const h = await harness([{ status: "FILLED", filledQuantity: 10 }]);
+        await h.tick(96);
+        assert.strictEqual(h.armedFor(), undefined);
+        assert.deepStrictEqual(h.sold(), [["SELL", 10]]);
+        assert.deepStrictEqual(h.events, ["executed"]);
+        h.monitor.stop();
+    });
+
+    it("stays armed when the order is rejected, and retries after a pause, not on every tick", async () => {
+        const h = await harness([{ status: "REJECTED", filledQuantity: 0 }, { status: "FILLED", filledQuantity: 10 }]);
+        await h.tick(96);
+        assert.strictEqual(h.armedFor(), 10);
+        assert.deepStrictEqual(h.events, ["trade-failed", "failed"]);
+
+        await h.tick(95, 500);
+        assert.deepStrictEqual(h.orders(), [10], "no second order within the pause");
+
+        await h.tick(95, RETRY);
+        assert.deepStrictEqual(h.orders(), [10, 10]);
+        assert.strictEqual(h.armedFor(), undefined);
+        h.monitor.stop();
+    });
+
+    it("stays armed when placing the order throws", async () => {
+        const h = await harness([new Error("NetworkException"), { status: "FILLED", filledQuantity: 10 }]);
+        await h.tick(96);
+        assert.strictEqual(h.armedFor(), 10);
+        await h.tick(96, RETRY);
+        assert.strictEqual(h.armedFor(), undefined);
+        h.monitor.stop();
+    });
+
+    it("after a partial fill stays armed for exactly what wasn't sold", async () => {
+        const h = await harness([{ status: "PARTIALLY_FILLED", filledQuantity: 4 }]);
+        await h.tick(96);
+        assert.strictEqual(h.armedFor(), 6);
+        assert.deepStrictEqual(h.sold(), [["SELL", 4]]);
+        assert.deepStrictEqual(h.events, ["failed"], "not reported as executed yet");
+        h.monitor.stop();
+    });
+
+    it("counts a partial fill even if the monitor is stopped while the order is out", async () => {
+        const h = await harness([{ status: "PARTIALLY_FILLED", filledQuantity: 4 }]);
+        h.onOrder(() => h.monitor.stop());
+        await h.tick(96);
+        assert.strictEqual(h.armedFor(), 6);
+    });
+
+    it("doesn't sell twice while the first order can still fill, and books the late fill", async () => {
+        const h = await harness(
+            [{ status: "PARTIALLY_FILLED", filledQuantity: 4 }],
+            [{ open: true, filledQuantity: 4, averagePrice: 96 }, { open: false, filledQuantity: 10, averagePrice: 95.4 }],
+        );
+        await h.tick(96);
+        await h.tick(95, RETRY); // still open at the exchange
+        assert.deepStrictEqual(h.orders(), [10]);
+        assert.strictEqual(h.armedFor(), 6);
+
+        await h.tick(99, RETRY); // filled meanwhile; noticed even above the stop price
+        assert.deepStrictEqual(h.orders(), [10]);
+        assert.deepStrictEqual(h.sold(), [["SELL", 4], ["SELL", 6]]);
+        assert.strictEqual(h.armedFor(), undefined);
+        assert.deepStrictEqual(h.events, ["failed", "executed"]);
+        h.monitor.stop();
+    });
+
+    it("sells the rest once the first order is cancelled part-filled", async () => {
+        const h = await harness(
+            [{ status: "PARTIALLY_FILLED", filledQuantity: 4 }, { status: "FILLED", filledQuantity: 6 }],
+            [{ open: false, filledQuantity: 5, averagePrice: 96 }],
+        );
+        await h.tick(96);
+        await h.tick(95, RETRY);
+        assert.deepStrictEqual(h.orders(), [10, 5]);
+        h.monitor.stop();
+    });
+
+    it("sends nothing more while it can't tell what happened to the first order", async () => {
+        const h = await harness([{ status: "PARTIALLY_FILLED", filledQuantity: 0 }], [null, null]);
+        await h.tick(96);
+        await h.tick(95, RETRY);
+        await h.tick(94, RETRY);
+        assert.deepStrictEqual(h.orders(), [10]);
+        assert.strictEqual(h.armedFor(), 10);
+        h.monitor.stop();
     });
 });

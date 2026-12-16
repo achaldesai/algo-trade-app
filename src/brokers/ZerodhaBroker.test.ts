@@ -336,6 +336,45 @@ describe("ZerodhaBroker MARKET order fill resolution", () => {
   });
 });
 
+describe("ZerodhaBroker order status", () => {
+  const brokerWith = async (orderHistory: unknown[] | Error) => {
+    const stub = {
+      ...buildKiteStub().stub,
+      getOrderTrades: async () => [],
+      getOrderHistory: async () => {
+        if (orderHistory instanceof Error) throw orderHistory;
+        return orderHistory;
+      },
+    } as unknown as Connect;
+    const broker = new ZerodhaBroker(
+      { apiKey: "key", accessToken: "access", defaultExchange: "NSE", product: "CNC" },
+      { dependencies: { createClient: () => stub, now: () => now } },
+    );
+    await broker.connect();
+    return broker;
+  };
+  const order = (status: string, filled_quantity: number) => ({ order_id: "o1", status, filled_quantity, average_price: 100, order_timestamp: now });
+
+  it("says whether an earlier order can still fill", async () => {
+    assert.deepEqual(await (await brokerWith([order("OPEN", 4)])).getOrderStatus("o1"), { open: true, filledQuantity: 4, averagePrice: 100 });
+    assert.deepEqual(await (await brokerWith([order("OPEN", 4), order("CANCELLED", 4)])).getOrderStatus("o1"), { open: false, filledQuantity: 4, averagePrice: 100 });
+    assert.deepEqual(await (await brokerWith([order("COMPLETE", 5)])).getOrderStatus("o1"), { open: false, filledQuantity: 5, averagePrice: 100 });
+  });
+
+  it("returns null when Kite can't say", async () => {
+    assert.equal(await (await brokerWith([])).getOrderStatus("o1"), null);
+    assert.equal(await (await brokerWith(new Error("NetworkException"))).getOrderStatus("o1"), null);
+  });
+
+  it("reports an order cancelled after a partial fill as partly filled, not rejected", async () => {
+    const cancelled = await (await brokerWith([order("CANCELLED", 2)])).placeOrder(baseOrder);
+    assert.deepEqual([cancelled.status, cancelled.filledQuantity], ["PARTIALLY_FILLED", 2]);
+
+    const rejected = await (await brokerWith([{ ...order("REJECTED", 0), status_message: "RMS: margin exceeds" }])).placeOrder(baseOrder);
+    assert.deepEqual([rejected.status, rejected.message], ["REJECTED", "RMS: margin exceeds"]);
+  });
+});
+
 describe("ZerodhaBroker.getFunds", () => {
   const liveBroker = (getMargins: () => Promise<unknown>) =>
     new ZerodhaBroker(

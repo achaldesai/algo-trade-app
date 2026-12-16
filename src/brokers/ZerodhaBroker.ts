@@ -3,7 +3,7 @@ import { authenticator } from "otplib";
 import { KiteConnect } from "kiteconnect";
 import PaperBroker from "./PaperBroker";
 import type BrokerClient from "./BrokerClient";
-import type { BrokerFunds, BrokerHolding } from "./BrokerClient";
+import type { BrokerFunds, BrokerHolding, BrokerOrderStatus } from "./BrokerClient";
 import type {
   BrokerOrderExecution,
   BrokerOrderRequest,
@@ -46,6 +46,8 @@ const DEFAULT_DEPENDENCIES: ZerodhaBrokerDependencies = {
 };
 
 const FALLBACK_VALIDITY_MINUTES = 30;
+
+const TERMINAL_ORDER_STATUSES = ["COMPLETE", "REJECTED", "CANCELLED"];
 
 const FILL_POLL_ATTEMPTS = 5;
 const FILL_POLL_DELAY_MS = 300;
@@ -361,6 +363,7 @@ export class ZerodhaBroker implements BrokerClient {
         filledQuantity,
         averagePrice,
         executedAt,
+        message: kiteOrder.status_message ?? undefined,
       } satisfies BrokerOrderExecution;
     }
 
@@ -414,11 +417,21 @@ export class ZerodhaBroker implements BrokerClient {
       return undefined;
     }
 
-    const terminalStatuses = ["COMPLETE", "REJECTED", "CANCELLED"];
     return (
-      history.find((entry) => terminalStatuses.includes(entry.status?.toUpperCase())) ??
+      history.find((entry) => TERMINAL_ORDER_STATUSES.includes(entry.status?.toUpperCase())) ??
       history[history.length - 1]
     );
+  }
+
+  async getOrderStatus(orderId: string): Promise<BrokerOrderStatus | null> {
+    if (!this.kiteSessionActive || !this.kite) return null;
+    const record = await this.getOrderRecord(orderId);
+    if (!record) return null;
+    return {
+      open: !TERMINAL_ORDER_STATUSES.includes(record.status?.toUpperCase()),
+      filledQuantity: record.filled_quantity ?? 0,
+      averagePrice: record.average_price ?? 0,
+    };
   }
 
   private resolveStatus(
@@ -426,8 +439,9 @@ export class ZerodhaBroker implements BrokerClient {
     requestedQuantity: number,
     kiteStatus?: string,
   ): BrokerOrderExecution["status"] {
+    // Cancelled after a partial fill is a partial fill: those shares did trade.
     const status = kiteStatus?.toUpperCase();
-    if (status === "REJECTED" || status === "CANCELLED") {
+    if (filledQuantity === 0 && (status === "REJECTED" || status === "CANCELLED")) {
       return "REJECTED";
     }
     if (filledQuantity > 0 && filledQuantity >= requestedQuantity) {

@@ -210,6 +210,31 @@ describe("TradingEngine broker fallback", () => {
     assert.equal(failedEvents.length, 1);
   });
 
+  it("reports a rejected order as a failure, not an execution", async () => {
+    const broker = new PlaceOrderFailingBroker();
+    broker.placeOrder = async (request) => ({
+      id: "o1", request, status: "REJECTED", filledQuantity: 0, averagePrice: 0, executedAt: new Date(), message: "RMS: margin exceeds",
+    });
+    const { service: portfolioService, recorded } = createPortfolioServiceStub();
+    const engine = new TradingEngine({
+      brokerFactory: async () => broker,
+      portfolioService,
+      marketData: new MarketDataService(),
+      riskManager: createTestRiskManager(),
+    });
+    const failedEvents: Array<{ error: string }> = [];
+    engine.on("trade-failed", (data) => failedEvents.push(data));
+    const strategy = new TestStrategy(broker);
+    engine.registerStrategy(strategy);
+
+    const result = await engine.evaluate(strategy.id, "test-user");
+
+    assert.deepEqual(result.executions[0].executions, []);
+    assert.match(result.executions[0].failures[0].error, /RMS: margin exceeds/);
+    assert.equal(failedEvents.length, 1);
+    assert.equal(recorded.length, 0);
+  });
+
   it("does not execute a skipped signal (no orders)", async () => {
     const broker = new PlaceOrderFailingBroker();
     const engine = new TradingEngine({

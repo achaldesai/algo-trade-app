@@ -277,25 +277,17 @@ export class TradingEngine extends EventEmitter {
         }
 
         const execution = await broker.placeOrder(order);
+        if (execution.status === "REJECTED" && execution.filledQuantity === 0) {
+          throw new Error(`Order rejected by broker${execution.message ? `: ${execution.message}` : ""}`);
+        }
         if (checksPaperCash && paperCash !== undefined && execution.filledQuantity > 0) {
           paperCash += (order.side === "BUY" ? -1 : 1) * execution.averagePrice * execution.filledQuantity;
         }
         this.riskManager.recordExecution(userId, execution);
         executions.push(execution);
 
-        if (execution.filledQuantity > 0 && execution.status !== "REJECTED") {
-          const trade: Trade = {
-            id: execution.id,
-            symbol: execution.request.symbol,
-            side: execution.request.side,
-            quantity: execution.filledQuantity,
-            price: execution.averagePrice,
-            executedAt: execution.executedAt,
-          };
-          await this.portfolioService.recordExternalTrade(userId, trade);
-
-          // Emit trade event for stop-loss monitor integration
-          this.emit("trade-executed", { trade, userId });
+        if (execution.filledQuantity > 0) {
+          await this.recordFill(userId, order, execution);
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : "Order execution failed";
@@ -306,6 +298,27 @@ export class TradingEngine extends EventEmitter {
     }
 
     return { signal, executions, failures };
+  }
+
+  /**
+   * Book a fill in the ledger and announce it. Also used for fills that arrive
+   * after placeOrder() returned (see StopLossMonitor).
+   */
+  async recordFill(
+    userId: string,
+    request: BrokerOrderRequest,
+    fill: Pick<BrokerOrderExecution, "id" | "filledQuantity" | "averagePrice" | "executedAt">,
+  ): Promise<void> {
+    const trade: Trade = {
+      id: fill.id,
+      symbol: request.symbol,
+      side: request.side,
+      quantity: fill.filledQuantity,
+      price: fill.averagePrice,
+      executedAt: fill.executedAt,
+    };
+    await this.portfolioService.recordExternalTrade(userId, trade);
+    this.emit("trade-executed", { trade, userId, request });
   }
 
   private emitBrokerUnavailable(userId: string, error: string): void {
