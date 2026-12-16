@@ -237,12 +237,14 @@ export class NotificationService {
     }
 
     /**
-     * Notify that the market data feed has recovered and trading has auto-resumed
+     * Notify that the market data feed has recovered, and whether trading resumed
      */
-    async notifyFeedRecovered(): Promise<void> {
+    async notifyFeedRecovered(resumed: boolean): Promise<void> {
         const embed: DiscordEmbed = {
             title: "✅ Feed Recovered",
-            description: "Market data feed recovered — trading auto-resumed",
+            description: resumed
+                ? "Market data feed recovered — trading auto-resumed"
+                : "Market data feed recovered — trading stays off until START",
             color: COLORS.INFO,
             timestamp: new Date().toISOString(),
             footer: { text: "Algo Trade App" },

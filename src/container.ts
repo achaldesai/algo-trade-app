@@ -343,6 +343,7 @@ export function createContainer(dbManager: DatabaseManager): AppContainer {
     tradingLoopService,
     notificationService,
     auditLogService,
+    isManuallyStopped: () => autoTradingService.getAutoStartStatus().manuallyStopped,
   });
 
   // ── Health (created after tradingLoopService) ────────────────────────────

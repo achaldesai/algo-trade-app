@@ -20,8 +20,10 @@ function makeTick(symbol: string, timestamp: Date): TickLike {
     return { symbol, price: 100, volume: 1, timestamp };
 }
 
-function createHarness(initialNow: Date) {
+function createHarness(initialNow: Date, trading = { running: true, manuallyStopped: false }) {
     const ticks = new Map<string, TickLike>();
+    const recoveries: boolean[] = [];
+    const criticalMessages: string[] = [];
     const calls = {
         loopStop: 0,
         loopStart: 0,
@@ -36,12 +38,13 @@ function createHarness(initialNow: Date) {
         getTick: (symbol: string) => ticks.get(symbol.toUpperCase()),
     };
     const tradingLoopService = {
-        stop: () => { calls.loopStop++; },
-        start: () => { calls.loopStart++; },
+        stop: () => { calls.loopStop++; trading.running = false; },
+        start: () => { calls.loopStart++; trading.running = true; },
+        getStatus: () => ({ running: trading.running }),
     };
     const notificationService = {
-        notifyCriticalError: async () => { calls.notifyCritical++; },
-        notifyFeedRecovered: async () => { calls.notifyRecovered++; },
+        notifyCriticalError: async (_type: string, message: string) => { calls.notifyCritical++; criticalMessages.push(message); },
+        notifyFeedRecovered: async (resumed: boolean) => { calls.notifyRecovered++; recoveries.push(resumed); },
     };
     const auditLogService = {
         log: async () => { calls.audit++; },
@@ -52,6 +55,7 @@ function createHarness(initialNow: Date) {
         tradingLoopService,
         notificationService,
         auditLogService,
+        isManuallyStopped: () => trading.manuallyStopped,
         now: () => currentTime,
     });
 
@@ -59,7 +63,21 @@ function createHarness(initialNow: Date) {
         ticks,
         calls,
         monitor,
+        trading,
+        recoveries,
+        criticalMessages,
         setNow: (d: Date) => { currentTime = d; },
+        /** Prices arrive, stop for a minute (the monitor halts), then return. */
+        feedGap: (duringGap: () => void = () => { }) => {
+            const back = new Date(initialNow.getTime() + 60_000);
+            ticks.set("RELIANCE", makeTick("RELIANCE", initialNow));
+            monitor.checkForTest();
+            currentTime = back;
+            monitor.checkForTest();
+            duringGap();
+            ticks.set("RELIANCE", makeTick("RELIANCE", back));
+            monitor.checkForTest();
+        },
     };
 }
 
@@ -129,6 +147,30 @@ describe("FeedHealthMonitor", () => {
         assert.equal(calls.audit, 2); // halt + recovery
         assert.equal(calls.loopStop, 1); // no additional stop
         assert.equal(calls.notifyCritical, 1); // no additional critical alert
+    });
+
+    it("resumes trading that was on before the gap", () => {
+        const { feedGap, trading, recoveries, criticalMessages } = createHarness(MARKET_HOURS_NOW);
+        feedGap();
+        assert.equal(trading.running, true);
+        assert.deepEqual(recoveries, [true]);
+        assert.match(criticalMessages[0], /trading halted/);
+    });
+
+    it("leaves trading off if it was off before the gap", () => {
+        const { feedGap, trading, calls, recoveries, criticalMessages } = createHarness(MARKET_HOURS_NOW, { running: false, manuallyStopped: false });
+        feedGap();
+        assert.equal(calls.loopStart, 0);
+        assert.equal(trading.running, false);
+        assert.deepEqual(recoveries, [false], "still says the feed is back");
+        assert.doesNotMatch(criticalMessages[0], /halted/);
+    });
+
+    it("leaves trading off if STOP or panic sell was pressed during the gap", () => {
+        const { feedGap, trading, calls, recoveries } = createHarness(MARKET_HOURS_NOW);
+        feedGap(() => { trading.manuallyStopped = true; });
+        assert.equal(calls.loopStart, 0);
+        assert.deepEqual(recoveries, [false]);
     });
 
     it("does not halt at market open with only yesterday's stale tick", () => {
