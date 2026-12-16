@@ -52,6 +52,17 @@ const TERMINAL_ORDER_STATUSES = ["COMPLETE", "REJECTED", "CANCELLED"];
 const FILL_POLL_ATTEMPTS = 5;
 const FILL_POLL_DELAY_MS = 300;
 
+const MAX_TAG_LENGTH = 20;
+
+/**
+ * Kite takes alphanumeric tags of up to 20 characters. The app's own tags are
+ * longer and hyphenated ("STOP-LOSS-<ms>"), so shorten the copy we send; the
+ * end goes first, which keeps the part that says what the order was for.
+ */
+function toKiteTag(tag?: string): string | undefined {
+  return tag?.replace(/[^a-z0-9]/gi, "").slice(0, MAX_TAG_LENGTH) || undefined;
+}
+
 export class ZerodhaBroker implements BrokerClient {
   public readonly name = "zerodha";
 
@@ -571,7 +582,7 @@ export class ZerodhaBroker implements BrokerClient {
       order_type: orderType,
       validity,
       price: order.price,
-      tag: order.tag,
+      tag: toKiteTag(order.tag),
     };
   }
 

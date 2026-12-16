@@ -249,6 +249,45 @@ describe("ZerodhaBroker kiteconnect integration", () => {
   });
 });
 
+describe("ZerodhaBroker order tags", () => {
+  const sentTag = async (tag?: string) => {
+    const sent: Array<{ tag?: string }> = [];
+    const stub = {
+      ...buildKiteStub().stub,
+      placeOrder: async (_variety: string, params: { tag?: string }) => {
+        sent.push(params);
+        return { order_id: "order-1" };
+      },
+    } as unknown as Connect;
+    const broker = new ZerodhaBroker(
+      { apiKey: "key", accessToken: "access", defaultExchange: "NSE", product: "CNC" },
+      { dependencies: { createClient: () => stub, now: () => now } },
+    );
+    await broker.connect();
+    const execution = await broker.placeOrder({ ...baseOrder, tag });
+    assert.equal(execution.request.tag, tag, "the app's own tag is kept: RiskManager and StopLossMonitor match its prefix");
+    return sent[0].tag;
+  };
+
+  // Kite documents `tag` as alphanumeric, 20 characters at most.
+  const tags: Array<[string, string]> = [
+    ["STOP-LOSS-1765891200123", "STOPLOSS176589120012"],
+    ["PANIC-SELL-1765891200123", "PANICSELL17658912001"],
+    ["VWAP-1765891200123", "VWAP1765891200123"],
+    ["TWAP-1/6", "TWAP16"],
+  ];
+  for (const [tag, expected] of tags) {
+    it(`sends ${tag} as ${expected}`, async () => {
+      assert.equal(await sentTag(tag), expected);
+    });
+  }
+
+  it("sends no tag when the order has none", async () => {
+    assert.equal(await sentTag(undefined), undefined);
+    assert.equal(await sentTag("--"), undefined);
+  });
+});
+
 describe("ZerodhaBroker MARKET order fill resolution", () => {
   it("polls getOrderTrades until the fill settles", async () => {
     const { stub } = buildKiteStub();
