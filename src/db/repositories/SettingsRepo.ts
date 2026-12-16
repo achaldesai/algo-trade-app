@@ -25,8 +25,8 @@ export interface RiskLimits {
  * in the hot path. Writes go to LMDB and update the cache.
  *
  * Emits:
- *   - `updated: <userId>` with the new RiskLimits
- *   - `updated` (global, for backward compat)
+ *   - `updated:<userId>` with (limits)
+ *   - `updated` with (limits, userId)
  */
 const UNIVERSE_KEY = "scanner:universe";
 const PAPER_CASH_PREFIX = "paperStartingCash:";
@@ -102,11 +102,14 @@ export class SettingsRepo extends EventEmitter {
     }
 
     /**
-     * Reset a user's risk limits to the configured defaults.
+     * Reset a user's risk limits to the configured defaults. A tripped circuit
+     * breaker is not a limit, so it stays tripped (also across a restart).
      */
     async resetToDefaults(userId: string): Promise<RiskLimits> {
-        await this.saveRiskLimits(userId, this.defaults);
-        return { ...this.defaults };
+        const limits: RiskLimits = { ...this.defaults };
+        if (this.getRiskLimits(userId).circuitBroken) limits.circuitBroken = true;
+        await this.saveRiskLimits(userId, limits);
+        return limits;
     }
 
     /**

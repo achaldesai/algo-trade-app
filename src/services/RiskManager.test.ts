@@ -1,7 +1,12 @@
-import { describe, it, mock, beforeEach } from "node:test";
+import { describe, it, mock, beforeEach, afterEach } from "node:test";
 import assert from "node:assert";
+import { once } from "node:events";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { RiskManager, type RiskLimits } from "./RiskManager";
-import type { SettingsRepo } from "../db/repositories/SettingsRepo";
+import { SettingsRepo } from "../db/repositories/SettingsRepo";
+import { DatabaseManager } from "../db/DatabaseManager";
 import type { BrokerOrderRequest } from "../types";
 
 describe("RiskManager", () => {
@@ -291,5 +296,75 @@ describe("RiskManager", () => {
             assert.strictEqual(riskManager.isCircuitBroken("test-user"), true);
             assert.strictEqual(circuitEventTriggered, true);
         });
+    });
+});
+
+// Uses the real SettingsRepo: a mocked `on` can't catch the two sides
+// disagreeing about the event's arguments.
+describe("RiskManager with a real SettingsRepo", () => {
+    const defaults: RiskLimits = {
+        maxDailyLoss: 1000,
+        maxDailyLossPercent: 2,
+        maxPositionSize: 5000,
+        maxOpenPositions: 3,
+        stopLossPercent: 1.5,
+    };
+    const buy = (quantity: number): BrokerOrderRequest => ({ symbol: "TEST", side: "BUY", quantity, type: "LIMIT", price: 100 });
+
+    let root: string;
+    let db: DatabaseManager;
+    let repo: SettingsRepo;
+
+    beforeEach(async () => {
+        root = await fs.mkdtemp(path.join(os.tmpdir(), "risk-manager-"));
+        db = new DatabaseManager(path.join(root, "store"));
+        await db.open();
+        repo = new SettingsRepo(db, defaults);
+        repo.load();
+    });
+
+    afterEach(async () => {
+        await db.close();
+        await fs.rm(root, { recursive: true, force: true });
+    });
+
+    it("applies changed limits at once, to that user only", async () => {
+        const riskManager = new RiskManager(repo);
+        assert.strictEqual(riskManager.checkOrderAllowed("alice", buy(20), 0, 0).allowed, true);
+        assert.strictEqual(riskManager.checkOrderAllowed("bob", buy(20), 0, 0).allowed, true);
+
+        await repo.saveRiskLimits("alice", { ...defaults, maxPositionSize: 1000 });
+
+        assert.strictEqual(riskManager.getStatus("alice").limits.maxPositionSize, 1000);
+        assert.strictEqual(riskManager.checkOrderAllowed("alice", buy(20), 0, 0).allowed, false);
+        assert.strictEqual(riskManager.checkOrderAllowed("bob", buy(20), 0, 0).allowed, true);
+    });
+
+    it("keeps a tripped breaker tripped when limits are changed or reset, even after a restart", async () => {
+        const riskManager = new RiskManager(repo);
+        await riskManager.updatePnL("alice", -1500, 0);
+
+        await repo.saveRiskLimits("alice", { ...defaults, maxDailyLoss: 50_000 });
+        assert.strictEqual(riskManager.isCircuitBroken("alice"), true);
+
+        const persisted = once(repo, "updated");
+        await riskManager.updatePnL("bob", -1500, 0);
+        await persisted;
+        await repo.resetToDefaults("bob");
+        assert.strictEqual(riskManager.isCircuitBroken("bob"), true);
+
+        const restarted = new SettingsRepo(db, defaults);
+        restarted.load();
+        assert.strictEqual(new RiskManager(restarted).isCircuitBroken("bob"), true);
+    });
+
+    it("doesn't leak one user's tripped breaker into everyone's defaults", async () => {
+        const riskManager = new RiskManager(repo);
+        await repo.resetToDefaults("alice");
+        await riskManager.updatePnL("alice", -1500, 0);
+
+        assert.strictEqual(riskManager.isCircuitBroken("alice"), true);
+        assert.strictEqual(repo.getDefaults().circuitBroken, undefined);
+        assert.strictEqual(riskManager.isCircuitBroken("carol"), false);
     });
 });

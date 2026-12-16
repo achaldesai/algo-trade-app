@@ -35,14 +35,12 @@ export class RiskManager extends EventEmitter {
     constructor(private readonly settingsRepo: SettingsRepo) {
         super();
 
-        // Listen for setting changes
-        this.settingsRepo.on('updated', (userId: string, newLimits: RiskLimits) => {
+        // Apply changed limits at once. The breaker is this class's own state, so
+        // a limits change neither trips nor clears it. Copy: the repo may emit
+        // its shared defaults object, and state.limits is mutated here.
+        this.settingsRepo.on("updated", (newLimits: RiskLimits, userId: string) => {
             const state = this.getUserState(userId);
-            state.limits = newLimits;
-            // Update local state if config changed externally
-            if (newLimits.circuitBroken !== undefined) {
-                state.circuitBroken = newLimits.circuitBroken;
-            }
+            state.limits = { ...newLimits, circuitBroken: state.circuitBroken };
             logger.info({ userId, newLimits }, "Risk limits updated in RiskManager");
         });
     }
