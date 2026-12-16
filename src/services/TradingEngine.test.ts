@@ -21,7 +21,6 @@ function createTestRiskManager(): RiskManager {
   const mockSettings = {
     getRiskLimits: () => ({
       maxDailyLoss: 100000,
-      maxDailyLossPercent: 10,
       maxPositionSize: 100000,
       maxOpenPositions: 50,
       stopLossPercent: 3,

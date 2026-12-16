@@ -14,7 +14,6 @@ describe("DatabaseManager backup/restore", () => {
   const putLimit = (maxDailyLoss: number) =>
     db.handles.settings.put("risk-limits", {
       maxDailyLoss,
-      maxDailyLossPercent: 2,
       maxPositionSize: 100000,
       maxOpenPositions: 5,
       stopLossPercent: 2,

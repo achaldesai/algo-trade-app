@@ -100,7 +100,6 @@ class MockRiskManager {
             dailyPnL: 0,
             limits: {
                 maxDailyLoss: 5000,
-                maxDailyLossPercent: 2,
                 maxPositionSize: 100000,
                 maxOpenPositions: 5,
                 stopLossPercent: 3,

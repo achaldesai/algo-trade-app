@@ -8,7 +8,6 @@ import { DEFAULT_PAPER_STARTING_CASH, SettingsRepo, type RiskLimits } from "./Se
 
 const defaults: RiskLimits = {
   maxDailyLoss: 1000,
-  maxDailyLossPercent: 2,
   maxPositionSize: 10_000,
   maxOpenPositions: 5,
   stopLossPercent: 2,
@@ -42,6 +41,13 @@ describe("SettingsRepo paper starting cash", () => {
     reloaded.load();
     assert.equal(reloaded.getPaperStartingCash("alice"), 5000);
     assert.deepEqual(reloaded.getRiskLimits("alice"), defaults, "not mistaken for risk limits");
+  });
+
+  it("drops the retired maxDailyLossPercent from limits saved by older versions", async () => {
+    await db.handles.settings.put("riskLimits:alice", { ...defaults, maxOpenPositions: 7, maxDailyLossPercent: 2 } as RiskLimits);
+    const repo = new SettingsRepo(db, defaults);
+    repo.load();
+    assert.deepEqual(repo.getRiskLimits("alice"), { ...defaults, maxOpenPositions: 7 });
   });
 
   it("keeps auto-start trading off by default, and persists it when switched on", async () => {

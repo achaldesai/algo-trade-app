@@ -63,6 +63,7 @@
 
 ### Safety fixes
 - **Daily loss limit**: it never worked, because nothing told the risk manager about losses, and a tripped circuit breaker stayed tripped for good. Today's real P&L now feeds it before every order and every 5 seconds, using live prices, with positions from earlier days measured from yesterday's close. The breaker clears at midnight IST, and survives a restart on the day it tripped.
+- **Removed `MAX_DAILY_LOSS_PERCENT`** and "Max Daily Loss (%)" on the dashboard. It could be set but was never enforced. `MAX_DAILY_LOSS`, in rupees, is the daily loss limit.
 - **Daily P&L endpoint** (`GET /api/pnl/daily`):
   - it cached one response for everyone, so for 5 seconds after one user's request, every other user got that user's positions, trades and P&L. The cache is gone;
   - "today" now starts at midnight IST, like the loss limit, instead of the server's midnight. The date shown was also a day behind on a server set to IST;

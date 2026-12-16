@@ -199,7 +199,6 @@ export function createContainer(dbManager: DatabaseManager): AppContainer {
 
   const defaultRiskLimits: RiskLimits = {
     maxDailyLoss: env.maxDailyLoss,
-    maxDailyLossPercent: env.maxDailyLossPercent,
     maxPositionSize: env.maxPositionSize,
     maxPositionSizePerSymbol: env.maxPositionSizePerSymbol,
     maxOpenPositions: env.maxOpenPositions,

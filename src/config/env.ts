@@ -85,7 +85,6 @@ export const env = {
 
   // Risk Management Defaults
   maxDailyLoss: parseNumberWithFallback(process.env.MAX_DAILY_LOSS, 5000),
-  maxDailyLossPercent: parseNumberWithFallback(process.env.MAX_DAILY_LOSS_PERCENT, 2),
   stopLossPercent: parseNumberWithFallback(process.env.STOP_LOSS_PERCENT, 3),
   maxOpenPositions: parseNumberWithFallback(process.env.MAX_OPEN_POSITIONS, 5),
 

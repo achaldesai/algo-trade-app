@@ -616,7 +616,6 @@ async function loadSettings() {
         const settings = await res.json();
 
         document.getElementById('maxDailyLoss').value = settings.maxDailyLoss;
-        document.getElementById('maxDailyLossPercent').value = settings.maxDailyLossPercent;
         document.getElementById('stopLossPercent').value = settings.stopLossPercent;
         document.getElementById('maxOpenPositions').value = settings.maxOpenPositions;
         document.getElementById('maxPositionSize').value = settings.maxPositionSize;
@@ -634,7 +633,6 @@ document.getElementById('settings-form').addEventListener('submit', async (e) =>
     // Convert string values to numbers for the API
     const data = {
         maxDailyLoss: Number(rawData.maxDailyLoss),
-        maxDailyLossPercent: Number(rawData.maxDailyLossPercent),
         stopLossPercent: Number(rawData.stopLossPercent),
         maxOpenPositions: Number(rawData.maxOpenPositions),
         maxPositionSize: Number(rawData.maxPositionSize)

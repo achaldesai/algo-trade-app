@@ -27,7 +27,6 @@ export interface TradeRecord {
 
 export interface RiskLimitsRecord {
     maxDailyLoss: number;
-    maxDailyLossPercent: number;
     maxPositionSize: number;
     maxOpenPositions: number;
     stopLossPercent: number;
