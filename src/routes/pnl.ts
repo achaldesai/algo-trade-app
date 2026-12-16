@@ -2,37 +2,24 @@ import { Router } from "express";
 import { getContainer } from "../util/getContainer";
 import { userAuthMiddleware } from "../middleware/userAuth";
 import env from "../config/env";
+import { istDayKey, istDayStart } from "../utils/marketHours";
 import type { Trade, TradeSummary, PortfolioPositionSnapshot } from "../types";
 
 const router = Router();
 router.use(userAuthMiddleware);
 
-const CACHE_TTL_MS = 5000;
-let dailyPnLCache: { data: unknown; timestamp: number } | null = null;
-
 router.get("/daily", async (req, res, next) => {
     try {
-        if (dailyPnLCache && (Date.now() - dailyPnLCache.timestamp < CACHE_TTL_MS)) {
-            res.json(dailyPnLCache.data);
-            return;
-        }
-
         const { portfolioService, marketDataService, riskManager } = getContainer(req);
         const userId = req.user!.userId;
 
         const allTrades = portfolioService.listTrades(userId);
 
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
-        const todayEnd = new Date(today);
-        todayEnd.setHours(23, 59, 59, 999);
+        const now = new Date();
+        const dayStart = istDayStart(now);
+        const todaysTrades = allTrades.filter((trade: Trade) => trade.executedAt >= dayStart);
 
-        const todaysTrades = allTrades.filter((trade: Trade) => {
-            const tradeDate = new Date(trade.executedAt);
-            return tradeDate >= today && tradeDate <= todayEnd;
-        });
-
-        const dailyRealizedPnL = portfolioService.getRealizedPnl(userId, today);
+        const dailyRealizedPnL = portfolioService.getRealizedPnl(userId, dayStart);
 
         const snapshot = portfolioService.getSnapshot(userId);
 
@@ -63,19 +50,25 @@ router.get("/daily", async (req, res, next) => {
 
         const riskStatus = riskManager.getStatus(userId);
         const totalPnL = dailyRealizedPnL + totalUnrealizedPnL;
+        const daily = portfolioService.getDailyPnl(userId, now);
 
-        const responseData = {
+        res.json({
             success: true,
             data: {
-                date: today.toISOString().split('T')[0],
+                date: istDayKey(now),
                 mode: {
                     paperTrading: env.paperTrading,
                     brokerProvider: env.brokerProvider,
                 },
                 summary: {
+                    // Today's realized P&L plus unrealized P&L since entry.
                     realizedPnL: Number(dailyRealizedPnL.toFixed(2)),
                     unrealizedPnL: Number(totalUnrealizedPnL.toFixed(2)),
                     totalPnL: Number(totalPnL.toFixed(2)),
+                    // What the daily loss limit acts on: positions held overnight
+                    // count from yesterday's close, so this can differ from totalPnL.
+                    dailyPnL: Number((daily.realized + daily.unrealized).toFixed(2)),
+                    maxDailyLoss: riskStatus.limits.maxDailyLoss,
                     tradeCount: todaysTrades.length,
                     circuitBroken: riskStatus.circuitBroken,
                 },
@@ -89,12 +82,9 @@ router.get("/daily", async (req, res, next) => {
                     executedAt: t.executedAt.toISOString(),
                     notes: t.notes,
                 })),
-                generatedAt: new Date().toISOString(),
+                generatedAt: now.toISOString(),
             },
-        };
-
-        dailyPnLCache = { data: responseData, timestamp: Date.now() };
-        res.json(responseData);
+        });
     } catch (error) {
         next(error);
     }

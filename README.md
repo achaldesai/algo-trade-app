@@ -89,7 +89,7 @@ The server listens on port `3000` by default. Access the web dashboard at `http:
 ### P&L APIs
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/pnl/daily` | Today's P&L summary |
+| GET | `/api/pnl/daily` | Today's P&L (since midnight IST), including `dailyPnL`, the number the daily loss limit acts on |
 | GET | `/api/pnl/summary` | Overall P&L summary |
 | GET | `/api/pnl/positions` | Open positions with live prices |
 

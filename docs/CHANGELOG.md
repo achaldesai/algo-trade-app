@@ -63,6 +63,10 @@
 
 ### Safety fixes
 - **Daily loss limit**: it never worked, because nothing told the risk manager about losses, and a tripped circuit breaker stayed tripped for good. Today's real P&L now feeds it before every order and every 5 seconds, using live prices, with positions from earlier days measured from yesterday's close. The breaker clears at midnight IST, and survives a restart on the day it tripped.
+- **Daily P&L endpoint** (`GET /api/pnl/daily`):
+  - it cached one response for everyone, so for 5 seconds after one user's request, every other user got that user's positions, trades and P&L. The cache is gone;
+  - "today" now starts at midnight IST, like the loss limit, instead of the server's midnight. The date shown was also a day behind on a server set to IST;
+  - new `summary.dailyPnL` and `summary.maxDailyLoss` give the P&L the loss limit acts on, and the limit. The dashboard shows them as Today's P&L and says when the limit has halted trading. `realizedPnL`, `unrealizedPnL` and `totalPnL` mean what they did: the last two count from entry, so they could show a gain while today's loss had stopped trading.
 - **Risk settings**: changed limits apply at once instead of after a restart. Resetting them to defaults no longer clears a tripped breaker.
 - **Stop-losses** stay armed for whatever didn't sell. They used to be deleted even when the order was rejected or only part-filled. The monitor checks what became of the first order before sending another, so it can't sell twice. Rejected orders are now reported as failures.
 - **Feed gaps**: trading resumes after a price gap only if the gap is what stopped it, not after STOP or panic sell.

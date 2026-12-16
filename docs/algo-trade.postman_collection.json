@@ -999,7 +999,7 @@
                 "daily"
               ]
             },
-            "description": "Get today's P&L summary including realized P&L, unrealized P&L, trades executed today, and current positions"
+            "description": "Get today's P&L summary (since midnight IST): realized P&L, unrealized P&L since entry, dailyPnL (what the daily loss limit acts on) and maxDailyLoss, trades executed today, and current positions"
           }
         },
         {

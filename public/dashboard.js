@@ -521,6 +521,14 @@ async function updateDailyPnL() {
             updatePnLValue('unrealized-pnl', summary.unrealizedPnL);
             updatePnLValue('total-pnl', summary.totalPnL);
 
+            // The number the daily loss limit acts on
+            updatePnLValue('daily-pnl', summary.dailyPnL);
+            const limitNote = document.getElementById('daily-pnl-note');
+            limitNote.textContent = summary.circuitBroken
+                ? 'Loss limit hit: trading halted until midnight IST'
+                : `Trading halts at ${formatCurrency(-summary.maxDailyLoss)}`;
+            limitNote.classList.toggle('loss', summary.circuitBroken);
+
             document.getElementById('trade-count').textContent = summary.tradeCount;
             document.getElementById('pnl-date').textContent = dailyData.data.date;
         }
