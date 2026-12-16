@@ -5,6 +5,7 @@ import { authenticator } from "otplib";
 import env from "../config/env";
 import logger from "../utils/logger";
 import { HttpError } from "../utils/HttpError";
+import { nextKiteTokenExpiry } from "../utils/marketHours";
 import type { ZerodhaTokenData, AngelOneTokenData } from "../types/tokens";
 import { userAuthMiddleware } from "../middleware/userAuth";
 import { getContainer } from "../util/getContainer";
@@ -76,12 +77,7 @@ router.get("/zerodha/callback", userAuthMiddleware, asyncHandler(async (req: Req
 
     const session = await kite.generateSession(requestToken, env.brokerApiSecret);
 
-    const now = new Date();
-    const expiryDate = new Date(now);
-    expiryDate.setUTCHours(0, 30, 0, 0);
-    if (expiryDate <= now) {
-      expiryDate.setDate(expiryDate.getDate() + 1);
-    }
+    const expiryDate = nextKiteTokenExpiry(new Date());
 
     const tokenData: ZerodhaTokenData = {
       accessToken: session.access_token,
@@ -130,13 +126,7 @@ router.post("/zerodha/callback", userAuthMiddleware, asyncHandler(async (req: Re
 
     const session = await kite.generateSession(requestToken, env.brokerApiSecret);
 
-    // Calculate expiry (Zerodha tokens expire at 6 AM IST next day)
-    const now = new Date();
-    const expiryDate = new Date(now);
-    expiryDate.setUTCHours(0, 30, 0, 0); // 6 AM IST = 00:30 UTC
-    if (expiryDate <= now) {
-      expiryDate.setDate(expiryDate.getDate() + 1);
-    }
+    const expiryDate = nextKiteTokenExpiry(new Date());
 
     const tokenData: ZerodhaTokenData = {
       accessToken: session.access_token,

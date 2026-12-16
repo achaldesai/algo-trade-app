@@ -68,6 +68,7 @@ const buildKiteStub = () => {
       stats.setAccessToken += 1;
     },
     getProfile: async () => ({ user_id: "AB1234" }),
+    setSessionExpiryHook: () => {},
     placeOrder: async () => {
       stats.placeOrder += 1;
       return { order_id: "order-1" };
@@ -128,6 +129,15 @@ describe("ZerodhaBroker.connect", () => {
       assert.equal(broker.isConnected(), false);
     });
   }
+
+  it("is no longer connected once Kite says the session has ended", async () => {
+    let sessionEnded = () => {};
+    const broker = brokerWith({ accessToken: "access" }, { setSessionExpiryHook: (hook: () => void) => { sessionEnded = hook; } });
+    await broker.connect();
+    sessionEnded(); // the SDK calls this on any TokenException
+    assert.equal(broker.isConnected(), false);
+    await assert.rejects(() => broker.placeOrder(baseOrder), /Zerodha session not active/);
+  });
 
   it("can connect on a later attempt", async () => {
     let up = false;

@@ -22,6 +22,7 @@ import type {
   TransactionType,
 } from "kiteconnect/types/connect";
 import logger from "../utils/logger";
+import { nextKiteTokenExpiry } from "../utils/marketHours";
 import env from "../config/env";
 import type { TokenRepo } from "../db/repositories/TokenRepo";
 import type { ZerodhaTokenData } from "../types/tokens";
@@ -35,7 +36,7 @@ export interface ZerodhaBrokerConfig {
   product: string;
 }
 
-interface ZerodhaBrokerDependencies {
+export interface ZerodhaBrokerDependencies {
   createClient: (apiKey: string) => Connect;
   now: () => Date;
 }
@@ -106,6 +107,13 @@ export class ZerodhaBroker implements BrokerClient {
 
     try {
       this.kite = this.dependencies.createClient(this.config.apiKey);
+      // Called on any TokenException: the token expired, or was replaced by a
+      // login elsewhere. This broker can't trade any more; BrokerFactory makes
+      // a new one.
+      this.kite.setSessionExpiryHook(() => {
+        this.connected = false;
+        this.kiteSessionActive = false;
+      });
       await this.establishSession(this.kite);
       this.kiteSessionActive = true;
       this.connected = true;
@@ -161,16 +169,9 @@ export class ZerodhaBroker implements BrokerClient {
   private async saveAutomatedToken(accessToken: string): Promise<void> {
     if (!this.tokenRepo) return;
 
-    const now = new Date();
-    const expiryDate = new Date(now);
-    expiryDate.setUTCHours(0, 30, 0, 0); // 6 AM IST = 00:30 UTC
-    if (expiryDate <= now) {
-      expiryDate.setDate(expiryDate.getDate() + 1);
-    }
-
     const tokenData: ZerodhaTokenData = {
       accessToken,
-      expiresAt: expiryDate.toISOString(),
+      expiresAt: nextKiteTokenExpiry(new Date()).toISOString(),
       userId: env.zerodhaUserId,
       apiKey: this.config.apiKey,
     };
