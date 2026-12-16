@@ -110,6 +110,8 @@ describe("Container", () => {
       "tradingLoopService",
       "autoTradingService",
       "tokenRefreshService",
+      "feedHealthMonitor",
+      "dailyLossMonitor",
     ];
 
     for (const key of expectedKeys) {

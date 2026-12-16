@@ -177,3 +177,63 @@ describe("PortfolioService trade handling", () => {
     assert.equal(position.unrealizedPnl, 120);
   });
 });
+
+describe("PortfolioService daily P&L", () => {
+  const NOW = new Date("2026-10-06T11:00:00+05:30"); // a Tuesday
+  const YESTERDAY = new Date("2026-10-05T11:00:00+05:30");
+  type Tick = { price: number; previousClose?: number; timestamp?: Date };
+
+  const serviceWith = async (trades: Array<[side: TradeSide, quantity: number, price: number, executedAt: Date]>, tick?: Tick) => {
+    const portfolio = new PortfolioService(createMockRepo(), {
+      getTick: (symbol) => (tick ? { symbol, volume: 1, timestamp: NOW, ...tick } : undefined),
+    });
+    for (const [i, [side, quantity, price, at]] of trades.entries()) {
+      // 1ms apart: the repo orders trades with equal times by (random) id.
+      const executedAt = new Date(at.getTime() + i);
+      await portfolio.recordExternalTrade("u", { id: "", symbol: "INFY", side, quantity, price, executedAt });
+    }
+    return portfolio;
+  };
+  const daily = async (...args: Parameters<typeof serviceWith>) => (await serviceWith(...args)).getDailyPnl("u", NOW);
+
+  it("marks open positions at the live price, not the last trade price", async () => {
+    const portfolio = await serviceWith([["BUY", 10, 100, NOW]], { price: 92 });
+    assert.equal(portfolio.getSnapshot("u").positions[0].unrealizedPnl, -80);
+    assert.deepEqual(portfolio.getDailyPnl("u", NOW), { realized: 0, unrealized: -80 });
+  });
+
+  it("adds what was realized today", async () => {
+    const trades: Parameters<typeof serviceWith>[0] = [["BUY", 10, 100, NOW], ["SELL", 4, 90, NOW]];
+    assert.deepEqual(await daily(trades, { price: 95 }), { realized: -40, unrealized: -30 });
+  });
+
+  it("starts the day at midnight IST", async () => {
+    const closedAt = (sell: string) => daily([["BUY", 10, 100, YESTERDAY], ["SELL", 10, 80, new Date(sell)]]);
+    assert.equal((await closedAt("2026-10-05T23:59:59+05:30")).realized, 0);
+    assert.equal((await closedAt("2026-10-06T00:00:00+05:30")).realized, -200);
+  });
+
+  it("measures carried positions from yesterday's close, so old losses don't count and old gains don't hide today's", async () => {
+    assert.deepEqual(await daily([["BUY", 10, 200, YESTERDAY]], { price: 88, previousClose: 90 }), { realized: 0, unrealized: -20 });
+    assert.deepEqual(await daily([["BUY", 10, 50, YESTERDAY]], { price: 88, previousClose: 100 }), { realized: 0, unrealized: -120 });
+    assert.deepEqual(await daily([["SELL", 10, 200, YESTERDAY]], { price: 95, previousClose: 90 }), { realized: 0, unrealized: -50 });
+    // Part sold, part added to, today.
+    assert.deepEqual(
+      await daily([["BUY", 10, 200, YESTERDAY], ["SELL", 5, 85, NOW], ["BUY", 5, 80, NOW]], { price: 80, previousClose: 90 }),
+      { realized: -25, unrealized: -50 },
+    );
+  });
+
+  it("is flat before the first tick of the day, whatever yesterday did", async () => {
+    const lastNight = { price: 80, previousClose: 100, timestamp: new Date("2026-10-05T15:30:00+05:30") };
+    assert.deepEqual(await daily([["BUY", 10, 100, YESTERDAY]], lastNight), { realized: 0, unrealized: 0 });
+  });
+
+  it("counts a position without a live price as unchanged, so a restart can't invent a loss", async () => {
+    assert.deepEqual(await daily([["BUY", 10, 100, YESTERDAY], ["BUY", 10, 50, YESTERDAY]]), { realized: 0, unrealized: 0 });
+  });
+
+  it("falls back to the entry price when yesterday's close isn't known", async () => {
+    assert.deepEqual(await daily([["BUY", 10, 100, YESTERDAY]], { price: 95 }), { realized: 0, unrealized: -50 });
+  });
+});

@@ -14,6 +14,8 @@ export interface RiskLimits {
     maxOpenPositions: number;
     stopLossPercent: number;
     circuitBroken?: boolean;
+    /** IST day (YYYY-MM-DD) the breaker tripped. It only applies on that day. */
+    circuitBrokenOn?: string;
 }
 
 // ─── Repository ──────────────────────────────────────────────────────────────
@@ -107,7 +109,8 @@ export class SettingsRepo extends EventEmitter {
      */
     async resetToDefaults(userId: string): Promise<RiskLimits> {
         const limits: RiskLimits = { ...this.defaults };
-        if (this.getRiskLimits(userId).circuitBroken) limits.circuitBroken = true;
+        const { circuitBroken, circuitBrokenOn } = this.getRiskLimits(userId);
+        if (circuitBroken) Object.assign(limits, { circuitBroken, circuitBrokenOn });
         await this.saveRiskLimits(userId, limits);
         return limits;
     }

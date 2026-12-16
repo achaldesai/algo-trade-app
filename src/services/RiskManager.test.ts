@@ -300,8 +300,9 @@ describe("RiskManager", () => {
 });
 
 // Uses the real SettingsRepo: a mocked `on` can't catch the two sides
-// disagreeing about the event's arguments.
-describe("RiskManager with a real SettingsRepo", () => {
+// disagreeing about the event's arguments. Some tests wait for a save, so time
+// out rather than hang if it never comes.
+describe("RiskManager with a real SettingsRepo", { timeout: 10_000 }, () => {
     const defaults: RiskLimits = {
         maxDailyLoss: 1000,
         maxDailyLossPercent: 2,
@@ -366,5 +367,63 @@ describe("RiskManager with a real SettingsRepo", () => {
         assert.strictEqual(riskManager.isCircuitBroken("alice"), true);
         assert.strictEqual(repo.getDefaults().circuitBroken, undefined);
         assert.strictEqual(riskManager.isCircuitBroken("carol"), false);
+    });
+
+    describe("daily reset", () => {
+        const TUESDAY = new Date("2026-10-06T11:00:00+05:30");
+        const TUESDAY_NIGHT = new Date("2026-10-06T23:59:59+05:30");
+        const WEDNESDAY = new Date("2026-10-07T00:00:00+05:30"); // still Tuesday in UTC
+
+        const trip = async (riskManager: RiskManager) => {
+            const persisted = once(repo, "updated");
+            await riskManager.updatePnL("alice", -1500, 0);
+            await persisted;
+        };
+        const restart = (now: Date) => {
+            const reloaded = new SettingsRepo(db, defaults);
+            reloaded.load();
+            return new RiskManager(reloaded, () => now);
+        };
+
+        it("clears a tripped breaker and yesterday's P&L at midnight IST", async () => {
+            let now = TUESDAY;
+            const riskManager = new RiskManager(repo, () => now);
+            await trip(riskManager);
+
+            now = TUESDAY_NIGHT;
+            assert.strictEqual(riskManager.checkOrderAllowed("alice", buy(1), 0, 0).allowed, false);
+
+            const persisted = once(repo, "updated");
+            now = WEDNESDAY;
+            assert.strictEqual(riskManager.checkOrderAllowed("alice", buy(1), 0, 0).allowed, true);
+            assert.strictEqual(riskManager.getStatus("alice").dailyPnL, 0);
+            await persisted;
+            assert.strictEqual(restart(WEDNESDAY).isCircuitBroken("alice"), false);
+        });
+
+        it("stays tripped across a restart the same day, but not one the next day", async () => {
+            await trip(new RiskManager(repo, () => TUESDAY));
+            assert.strictEqual(restart(TUESDAY_NIGHT).isCircuitBroken("alice"), true);
+            assert.strictEqual(restart(WEDNESDAY).isCircuitBroken("alice"), false);
+        });
+
+        it("keeps the day it tripped when limits are reset to defaults", async () => {
+            await trip(new RiskManager(repo, () => TUESDAY));
+            await repo.resetToDefaults("alice");
+            assert.strictEqual(restart(TUESDAY_NIGHT).isCircuitBroken("alice"), true);
+            assert.strictEqual(restart(WEDNESDAY).isCircuitBroken("alice"), false);
+        });
+
+        it("honours a breaker saved without a day (older versions) until the next day", async () => {
+            await repo.saveRiskLimits("alice", { ...defaults, circuitBroken: true });
+            let now = TUESDAY;
+            const persisted = once(repo, "updated");
+            const riskManager = new RiskManager(repo, () => now);
+            assert.strictEqual(riskManager.isCircuitBroken("alice"), true);
+            await persisted;
+            assert.strictEqual(restart(WEDNESDAY).isCircuitBroken("alice"), false);
+            now = WEDNESDAY;
+            assert.strictEqual(riskManager.isCircuitBroken("alice"), false);
+        });
     });
 });

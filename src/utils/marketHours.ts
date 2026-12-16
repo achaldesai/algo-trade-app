@@ -5,6 +5,16 @@
 
 export const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
 
+/** The calendar day in India, as YYYY-MM-DD. */
+export function istDayKey(date: Date): string {
+    return new Date(date.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+/** Midnight IST at the start of the day `date` falls on. */
+export function istDayStart(date: Date): Date {
+    return new Date(`${istDayKey(date)}T00:00:00+05:30`);
+}
+
 /**
  * Return true if `date` falls within NSE market hours on a weekday.
  * Market hours: Monday–Friday, 09:15–15:30 IST (both endpoints inclusive).

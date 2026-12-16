@@ -145,6 +145,7 @@ const createPortfolioServiceStub = () => {
         totalTrades: recorded.length,
       } satisfies PortfolioSnapshot;
     },
+    getDailyPnl: () => ({ realized: 0, unrealized: 0 }),
     async recordExternalTrade(trade: Trade): Promise<void> {
       recorded.push(trade);
     },

@@ -4,6 +4,7 @@ import type { SettingsRepo } from "../db/repositories/SettingsRepo";
 import type { BrokerOrderExecution, BrokerOrderRequest } from "../types";
 import { AsyncMutex } from "../util/AsyncMutex";
 import logger from "../utils/logger";
+import { istDayKey } from "../utils/marketHours";
 
 export interface RiskLimits {
     maxDailyLoss: number;
@@ -13,6 +14,8 @@ export interface RiskLimits {
     maxOpenPositions: number;
     stopLossPercent: number;
     circuitBroken?: boolean;
+    /** IST day (YYYY-MM-DD) the breaker tripped. It only applies on that day. */
+    circuitBrokenOn?: string;
 }
 
 export interface RiskCheckResult {
@@ -21,6 +24,8 @@ export interface RiskCheckResult {
 }
 
 export interface UserRiskState {
+    /** IST day the counters and breaker belong to. */
+    day: string;
     dailyRealizedPnL: number;
     dailyUnrealizedPnL: number;
     circuitBroken: boolean;
@@ -32,7 +37,10 @@ export class RiskManager extends EventEmitter {
     private userStates = new Map<string, UserRiskState>();
     private mutex = new AsyncMutex();
 
-    constructor(private readonly settingsRepo: SettingsRepo) {
+    constructor(
+        private readonly settingsRepo: SettingsRepo,
+        private readonly now: () => Date = () => new Date(),
+    ) {
         super();
 
         // Apply changed limits at once. The breaker is this class's own state, so
@@ -40,16 +48,23 @@ export class RiskManager extends EventEmitter {
         // its shared defaults object, and state.limits is mutated here.
         this.settingsRepo.on("updated", (newLimits: RiskLimits, userId: string) => {
             const state = this.getUserState(userId);
-            state.limits = { ...newLimits, circuitBroken: state.circuitBroken };
+            state.limits = { ...newLimits, ...this.breakerRecord(state) };
             logger.info({ userId, newLimits }, "Risk limits updated in RiskManager");
         });
     }
 
+    /**
+     * Every access goes through here, so the first one on a new IST day resets
+     * the counters and breaker. No timer to miss midnight, and a server that was
+     * off overnight resets too.
+     */
     private getUserState(userId: string): UserRiskState {
+        const today = istDayKey(this.now());
         let state = this.userStates.get(userId);
         if (!state) {
             const limits = this.settingsRepo.getRiskLimits(userId);
             state = {
+                day: (limits.circuitBroken && limits.circuitBrokenOn) || today,
                 dailyRealizedPnL: 0,
                 dailyUnrealizedPnL: 0,
                 circuitBroken: !!limits.circuitBroken,
@@ -57,8 +72,28 @@ export class RiskManager extends EventEmitter {
                 limits,
             };
             this.userStates.set(userId, state);
+            // Tripped by a version that didn't save the day: count it as today.
+            if (limits.circuitBroken && !limits.circuitBrokenOn) void this.saveBreaker(userId, state);
+        }
+        if (state.day !== today) {
+            state.day = today;
+            void this.resetDailyCounters(userId);
         }
         return state;
+    }
+
+    private breakerRecord(state: UserRiskState): Pick<RiskLimits, "circuitBroken" | "circuitBrokenOn"> {
+        return { circuitBroken: state.circuitBroken, circuitBrokenOn: state.circuitBroken ? state.day : undefined };
+    }
+
+    private async saveBreaker(userId: string, state: UserRiskState): Promise<void> {
+        state.limits = { ...state.limits, ...this.breakerRecord(state) };
+        try {
+            await this.settingsRepo.saveRiskLimits(userId, state.limits);
+        } catch (err) {
+            logger.error({ err, userId }, "CRITICAL: Failed to persist circuit breaker state");
+            this.emit("critical_error", { type: "persistence_failure", error: err, userId });
+        }
     }
 
     public checkOrderAllowed(userId: string, order: BrokerOrderRequest, currentUnrealizedPnL: number, openPositionsCount: number, currentPositionValue: number = 0): RiskCheckResult {
@@ -122,7 +157,10 @@ export class RiskManager extends EventEmitter {
         state.executionCount++;
     }
 
-    // Update PnL from PortfolioService
+    /**
+     * Feed in today's P&L (PortfolioService.getDailyPnl). Called before every
+     * order by TradingEngine and between orders by DailyLossMonitor.
+     */
     public async updatePnL(userId: string, realized: number, unrealized: number) {
         await this.mutex.runExclusive(async () => {
             const state = this.getUserState(userId);
@@ -142,32 +180,20 @@ export class RiskManager extends EventEmitter {
 
     public async resetDailyCounters(userId: string) {
         const state = this.getUserState(userId);
+        const wasBroken = state.circuitBroken;
         state.dailyRealizedPnL = 0;
         state.dailyUnrealizedPnL = 0;
         state.circuitBroken = false;
         state.executionCount = 0;
+        logger.info({ userId, wasBroken }, "Daily risk counters reset");
 
-        // Persist reset state
-        state.limits.circuitBroken = false;
-        try {
-            await this.settingsRepo.saveRiskLimits(userId, state.limits);
-            logger.info({ userId }, "Daily risk counters reset");
-        } catch (err) {
-            logger.error({ err, userId }, "CRITICAL: Failed to persist circuit breaker reset");
-            // We proceed but log critical error
-        }
+        if (wasBroken) await this.saveBreaker(userId, state);
     }
 
     private triggerCircuitBreaker(userId: string, reason: string) {
         const state = this.getUserState(userId);
         state.circuitBroken = true;
-
-        // Persist broken state
-        state.limits.circuitBroken = true;
-        this.settingsRepo.saveRiskLimits(userId, state.limits).catch((err: Error) => {
-            logger.error({ err, userId }, "CRITICAL: Failed to persist circuit breaker state");
-            this.emit("critical_error", { type: "persistence_failure", error: err, userId });
-        });
+        void this.saveBreaker(userId, state);
 
         logger.error({ reason, userId }, "CIRCUIT BREAKER TRIGGERED - TRADING HALTED FOR USER");
         this.emit("circuit_break", { reason, userId });

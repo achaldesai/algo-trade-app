@@ -10,6 +10,8 @@ import type {
 } from "../types";
 import type { PortfolioRepo, CreateTradeInput } from "../db/repositories/PortfolioRepo";
 import { RepositoryConflictError } from "../db/repositories/errors";
+import type { MarketDataService } from "./MarketDataService";
+import { istDayStart } from "../utils/marketHours";
 
 // ─── Input Types ─────────────────────────────────────────────────────────────
 
@@ -25,6 +27,11 @@ export interface CreateTradeInputPublic {
   price: number;
   executedAt?: Date;
   notes?: string;
+}
+
+export interface DailyPnl {
+  realized: number;
+  unrealized: number;
 }
 
 // ─── Position State Machine ──────────────────────────────────────────────────
@@ -100,7 +107,11 @@ function processTradeIntoPosition(state: PositionState, trade: Trade): { pnl: nu
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export class PortfolioService {
-  constructor(private readonly repo: PortfolioRepo) { }
+  /** `prices` supplies live marks; without it, positions are marked at the last trade. */
+  constructor(
+    private readonly repo: PortfolioRepo,
+    private readonly prices?: Pick<MarketDataService, "getTick">,
+  ) { }
 
   public async addStock(userId: string, input: CreateStockInput): Promise<Stock> {
     const symbol = input.symbol.trim().toUpperCase();
@@ -191,7 +202,7 @@ export class PortfolioService {
     const latestPrices = this.getLatestTradePrices(trades);
 
     const positions: PortfolioPositionSnapshot[] = summaries.map((summary) => {
-      const markPrice = latestPrices.get(summary.symbol) ?? summary.averageEntryPrice;
+      const markPrice = this.prices?.getTick(summary.symbol)?.price ?? latestPrices.get(summary.symbol) ?? summary.averageEntryPrice;
       const unrealizedPnl = summary.netQuantity * (markPrice - summary.averageEntryPrice);
       return {
         ...summary,
@@ -269,6 +280,46 @@ export class PortfolioService {
     }
 
     return Number(totalRealizedPnl.toFixed(2));
+  }
+
+  /**
+   * Profit or loss made today (since midnight IST), for the daily loss limit.
+   *
+   * Positions carried in from earlier days are measured from yesterday's close,
+   * not their entry price: otherwise an old loss would count again every day,
+   * and an old gain would hide today's loss. Without a known close they are
+   * measured from entry. A position with no live price counts as unchanged.
+   */
+  public getDailyPnl(userId: string, now: Date = new Date()): DailyPnl {
+    const dayStart = istDayStart(now);
+    const trades = this.repo.listTrades(userId); // oldest first
+    const states = new Map<string, PositionState>();
+    const apply = (trade: Trade) => {
+      const state = states.get(trade.symbol) ?? { netQuantity: 0, totalCost: 0, realizedPnl: 0 };
+      processTradeIntoPosition(state, trade);
+      states.set(trade.symbol, state);
+    };
+
+    trades.filter((t) => t.executedAt < dayStart).forEach(apply);
+
+    for (const [symbol, state] of states) {
+      const tick = this.prices?.getTick(symbol);
+      // Until today's first tick, the last price we have is the previous close.
+      const previousClose = tick && tick.timestamp < dayStart ? tick.price : tick?.previousClose;
+      if (previousClose) state.totalCost = state.netQuantity * previousClose;
+      state.realizedPnl = 0;
+    }
+
+    trades.filter((t) => t.executedAt >= dayStart).forEach(apply);
+
+    let realized = 0;
+    let unrealized = 0;
+    for (const [symbol, state] of states) {
+      realized += state.realizedPnl;
+      const tick = this.prices?.getTick(symbol);
+      if (tick) unrealized += state.netQuantity * tick.price - state.totalCost;
+    }
+    return { realized: Number(realized.toFixed(2)), unrealized: Number(unrealized.toFixed(2)) };
   }
 }
 

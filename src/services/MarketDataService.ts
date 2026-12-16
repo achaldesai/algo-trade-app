@@ -8,6 +8,7 @@ export interface UpdateTickInput {
   price: number;
   volume: number;
   averagePrice?: number;
+  previousClose?: number;
   timestamp?: Date | string;
 }
 
@@ -41,6 +42,7 @@ export class MarketDataService extends EventEmitter {
       price: Number(input.price.toFixed(4)),
       volume: Number(input.volume.toFixed(2)),
       averagePrice: input.averagePrice ? Number(input.averagePrice.toFixed(4)) : undefined,
+      previousClose: input.previousClose,
       timestamp,
     };
 

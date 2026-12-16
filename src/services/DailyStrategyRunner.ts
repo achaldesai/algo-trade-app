@@ -5,7 +5,7 @@ import type { UserRepo } from "../db/repositories/UserRepo";
 import type { StrategyConfigRepo } from "../db/repositories/StrategyConfigRepo";
 import type { HistoricalCandle } from "../types";
 import { warmupFetchStart } from "../strategies/dailyIndicators";
-import { IST_OFFSET_MS } from "../utils/marketHours";
+import { IST_OFFSET_MS, istDayKey } from "../utils/marketHours";
 import { badBarsNote, cleanCandles } from "../utils/candles";
 import logger from "../utils/logger";
 
@@ -32,8 +32,6 @@ export interface DailyStrategyRunnerDeps {
   isTradingEnabled: () => boolean;
   now?: () => Date;
 }
-
-const istDayKey = (d: Date) => new Date(d.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
 
 /** Milliseconds until the next weekday 15:15 IST strictly after `now`. */
 export function msUntilNextRun(now: Date): number {

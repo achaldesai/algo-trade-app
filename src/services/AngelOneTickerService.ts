@@ -274,12 +274,14 @@ export class AngelOneTickerService implements TickerClient {
     const ltp = lastTradedPrice / 100;
     const avgPrice = Number(data.avg_traded_price) / 100;
     const volume = Number(data.vol_traded);
+    const previousClose = Number(data.close_price) / 100;
 
     this.marketDataService.updateTick({
       symbol: subscription.symbol,
       price: ltp,
       volume: Number.isFinite(volume) ? volume : 0,
       averagePrice: Number.isFinite(avgPrice) ? avgPrice : undefined,
+      previousClose: previousClose > 0 ? previousClose : undefined,
       timestamp: new Date(),
     });
   }

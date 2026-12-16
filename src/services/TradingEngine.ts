@@ -256,14 +256,15 @@ export class TradingEngine extends EventEmitter {
       try {
         // Validation (Risk Checks)
         const portfolioSnapshot = await this.portfolioService.getSnapshot(userId);
-        const unrealizedPnL = portfolioSnapshot.positions.reduce((sum, p) => sum + p.unrealizedPnl, 0);
+        const daily = this.portfolioService.getDailyPnl(userId);
+        await this.riskManager.updatePnL(userId, daily.realized, daily.unrealized);
         const openPositionsCount = portfolioSnapshot.positions.filter(p => p.netQuantity !== 0).length;
 
         const position = portfolioSnapshot.positions.find(p => p.symbol === order.symbol);
         const refPrice = this.marketData.getTick(order.symbol)?.price ?? position?.averageEntryPrice ?? order.price ?? 0;
         const currentPositionValue = (position?.netQuantity ?? 0) * refPrice;
 
-        const riskResult = this.riskManager.checkOrderAllowed(userId, order, unrealizedPnL, openPositionsCount, currentPositionValue);
+        const riskResult = this.riskManager.checkOrderAllowed(userId, order, daily.unrealized, openPositionsCount, currentPositionValue);
         if (!riskResult.allowed) {
           throw new Error(`Risk check failed: ${riskResult.reason}`);
         }

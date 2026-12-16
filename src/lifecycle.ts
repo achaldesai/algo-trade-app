@@ -316,6 +316,9 @@ function buildPhases(app: Express): LifecyclePhase[] {
                 // Daily strategies run once a day near the close (only while trading is on)
                 state.container.dailyStrategyRunner.start();
 
+                // Feed today's P&L to the daily loss limit
+                state.container.dailyLossMonitor.start();
+
                 // Start feed health monitor (fail-safe kill switch)
                 state.container.feedHealthMonitor.start();
                 logger.info("Feed health monitor started");
@@ -368,8 +371,9 @@ function buildPhases(app: Express): LifecyclePhase[] {
                 // Stop stop-loss monitor
                 state.container.stopLossMonitor.stop();
 
-                // Stop feed health monitor
+                // Stop feed health and daily loss monitors
                 state.container.feedHealthMonitor.stop();
+                state.container.dailyLossMonitor.stop();
             },
         },
 

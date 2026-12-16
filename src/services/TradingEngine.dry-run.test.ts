@@ -30,6 +30,7 @@ function createMockPortfolioService() {
       listStocks: () => [],
       addStock: mock.fn(async () => ({ symbol: "AAPL", name: "Apple Inc.", createdAt: new Date() })),
       getSnapshot: async () => ({ generatedAt: new Date(), positions: [], totalTrades: 0 }),
+      getDailyPnl: () => ({ realized: 0, unrealized: 0 }),
       recordExternalTrade: async (_userId: string, trade: Trade) => { recorded.push(trade); },
     },
     recorded,
