@@ -39,7 +39,7 @@ describe("AngelOneBroker.connect", () => {
   };
   const brokerWith = (config: AngelOneBrokerConfig, generateSession: () => Promise<unknown>) =>
     new AngelOneBroker(config, {
-      createClient: () => ({ generateSession, setAccessToken: () => {} }) as unknown as SmartAPI,
+      createClient: () => ({ generateSession, setAccessToken: () => {}, setSessionExpiryHook: () => {} }) as unknown as SmartAPI,
       now: () => new Date(),
     });
 
@@ -74,6 +74,7 @@ describe("AngelOneBroker order status", () => {
           ({
             generateSession: async () => ({ status: true, data: { jwtToken: "jwt" } }),
             setAccessToken: () => {},
+            setSessionExpiryHook: () => {},
             placeOrder: async () => ({ status: true, data: { orderid: "o1" } }),
             getOrderBook: async () => {
               if (orderBook instanceof Error) throw orderBook;

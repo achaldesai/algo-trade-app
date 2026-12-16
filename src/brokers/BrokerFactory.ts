@@ -1,13 +1,18 @@
 import type BrokerClient from "./BrokerClient";
 import ZerodhaBroker, { type ZerodhaBrokerDependencies } from "./ZerodhaBroker";
-import AngelOneBroker from "./AngelOneBroker";
+import AngelOneBroker, { type AngelOneBrokerDependencies } from "./AngelOneBroker";
 import PaperBroker from "./PaperBroker";
 import env from "../config/env";
 import type { TokenRepo } from "../db/repositories/TokenRepo";
 import logger from "../utils/logger";
-import { nextKiteTokenExpiry } from "../utils/marketHours";
+import { nextAngelOneTokenExpiry, nextKiteTokenExpiry } from "../utils/marketHours";
 
 const RETRY_COOLDOWN_MS = 30_000;
+
+const SESSION_EXPIRY: Record<string, (now: Date) => Date> = {
+    zerodha: nextKiteTokenExpiry,
+    angelone: nextAngelOneTokenExpiry,
+};
 
 interface CachedBroker {
     broker: BrokerClient;
@@ -29,8 +34,8 @@ export class BrokerFactory {
     constructor(
         private readonly tokenRepo: TokenRepo,
         private readonly priceLookup?: (symbol: string) => number | undefined,
-        /** Kite client and clock, for tests. */
-        private readonly zerodha?: ZerodhaBrokerDependencies,
+        /** Broker clients and clocks, for tests. */
+        private readonly clients: { zerodha?: ZerodhaBrokerDependencies; angelone?: AngelOneBrokerDependencies } = {},
     ) { }
 
     async getBroker(userId: string): Promise<BrokerClient> {
@@ -64,7 +69,7 @@ export class BrokerFactory {
         const broker = await this.createBroker(userId);
         try {
             await broker.connect();
-            const expiresAt = broker.name === "zerodha" ? nextKiteTokenExpiry(new Date(this.now())).getTime() : Infinity;
+            const expiresAt = SESSION_EXPIRY[broker.name]?.(new Date(this.now())).getTime() ?? Infinity;
             this.instances.set(userId, { broker, login, expiresAt });
             this.connectFailures.delete(userId);
             return broker;
@@ -82,7 +87,7 @@ export class BrokerFactory {
     }
 
     private now(): number {
-        return (this.zerodha?.now() ?? new Date()).getTime();
+        return ((this.clients.zerodha ?? this.clients.angelone)?.now() ?? new Date()).getTime();
     }
 
     private async createBroker(userId: string): Promise<BrokerClient> {
@@ -102,7 +107,7 @@ export class BrokerFactory {
                     defaultExchange: env.brokerDefaultExchange,
                     product: env.brokerProduct,
                 },
-                { tokenRepo: this.tokenRepo, dependencies: this.zerodha }
+                { tokenRepo: this.tokenRepo, dependencies: this.clients.zerodha }
             );
         }
 
@@ -117,7 +122,7 @@ export class BrokerFactory {
                 totpSecret: env.angelOneTotpSecret,
                 defaultExchange: env.angelOneDefaultExchange,
                 productType: env.angelOneProductType,
-            });
+            }, this.clients.angelone);
             return broker;
         }
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
 import type { Connect } from "kiteconnect/types/connect";
+import type { SmartAPI } from "smartapi-javascript";
 import type { TokenRepo } from "../db/repositories/TokenRepo";
 import type { BrokerFactory } from "./BrokerFactory";
 
@@ -48,7 +49,7 @@ describe("BrokerFactory with Zerodha", () => {
     factory = new BrokerFactory(
       { getZerodhaToken: () => (storedToken ? { accessToken: storedToken } : null) } as unknown as TokenRepo,
       undefined,
-      { createClient, now: () => clock },
+      { zerodha: { createClient, now: () => clock } },
     );
   });
 
@@ -112,5 +113,45 @@ describe("BrokerFactory with Zerodha", () => {
     const [a, b] = await Promise.all([factory.getBroker("alice"), factory.getBroker("alice")]);
     assert.equal(a, b);
     assert.deepEqual(logins, ["first"]);
+  });
+});
+
+describe("BrokerFactory with Angel One", () => {
+  it("logs in again after the daily 5 AM token expiry, or when Angel One ends the session", async () => {
+    const { BrokerFactory } = await import("./BrokerFactory");
+    const { default: env } = await import("../config/env");
+    const saved = { ...env };
+    Object.assign(env, { brokerProvider: "angelone", angelOneApiKey: "key", angelOneClientId: "client", angelOnePassword: "pin", angelOneTotpSecret: "" });
+    try {
+      let clock = new Date("2026-12-16T09:00:00+05:30");
+      let logins = 0;
+      let endSession = () => {};
+      const createClient = () =>
+        ({
+          generateSession: async () => {
+            logins += 1;
+            return { status: true, data: { jwtToken: "jwt" } };
+          },
+          setAccessToken: () => {},
+          setSessionExpiryHook: (hook: () => void) => { endSession = hook; },
+        }) as unknown as SmartAPI;
+      const factory = new BrokerFactory({ getAngelOneToken: () => null } as unknown as TokenRepo, undefined, {
+        angelone: { createClient, now: () => clock },
+      });
+
+      await factory.getBroker("alice");
+      clock = new Date("2026-12-17T04:59:59+05:30");
+      await factory.getBroker("alice");
+      assert.equal(logins, 1);
+      clock = new Date("2026-12-17T05:00:00+05:30");
+      await factory.getBroker("alice");
+      assert.equal(logins, 2);
+
+      endSession();
+      await factory.getBroker("alice");
+      assert.equal(logins, 3);
+    } finally {
+      Object.assign(env, saved);
+    }
   });
 });
