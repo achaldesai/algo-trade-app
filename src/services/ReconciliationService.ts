@@ -77,16 +77,14 @@ export class ReconciliationService {
             let totalLocalCount = 0;
 
             for (const user of users) {
-                const broker = await this.brokerFactory(user.id);
-
-                // Ensure broker is connected
-                if (!broker.isConnected()) {
-                    try {
-                        await broker.connect();
-                    } catch (err) {
-                        logger.warn({ err, userId: user.id }, "Could not connect to broker for reconciliation");
-                        continue;
-                    }
+                // One user's failed login mustn't stop the others' reconciliation.
+                let broker: BrokerClient;
+                try {
+                    broker = await this.brokerFactory(user.id);
+                    if (!broker.isConnected()) await broker.connect();
+                } catch (err) {
+                    logger.warn({ err, userId: user.id }, "Could not connect to broker for reconciliation");
+                    continue;
                 }
 
                 // Fetch positions from broker

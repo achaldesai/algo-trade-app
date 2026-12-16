@@ -76,88 +76,98 @@ export class ZerodhaBroker implements BrokerClient {
     this.dependencies = opts.dependencies ?? DEFAULT_DEPENDENCIES;
   }
 
+  /**
+   * Log in to Kite. Rejects when no session can be established, so a connected
+   * broker is always one that can place orders.
+   */
   async connect(): Promise<void> {
     if (this.connected) {
       return;
     }
 
-    await this.fallback.connect();
-
     if (!this.config.apiKey) {
-      logger.warn({ broker: this.name }, "Zerodha broker disabled: missing API key, using paper fallback");
-      this.connected = true;
-      return;
+      throw new Error("Zerodha broker not connected: missing API key");
     }
+
+    await this.fallback.connect();
 
     try {
       this.kite = this.dependencies.createClient(this.config.apiKey);
-
-      if (this.config.accessToken) {
-        this.kite.setAccessToken(this.config.accessToken);
-        this.kiteSessionActive = true;
-        logger.info({ broker: this.name }, "Zerodha session established via access token");
-      } else if (this.config.requestToken && this.config.apiSecret) {
-        try {
-          const session = await this.kite.generateSession(this.config.requestToken, this.config.apiSecret);
-          this.kite.setAccessToken(session.access_token);
-          this.kiteSessionActive = true;
-          logger.info({ broker: this.name }, "Zerodha session established via request token");
-        } catch (error) {
-          logger.warn({ err: error }, "Failed to establish Zerodha session via request token");
-          this.kiteSessionActive = false;
-        }
-      } else if (env.zerodhaUserId && env.zerodhaPassword && env.zerodhaTotpSecret && this.config.apiSecret) {
-        try {
-          logger.info({ broker: this.name }, "Attempting automated Zerodha login with TOTP");
-          const session = await this.getAutomatedSession();
-          if (session?.access_token) {
-            this.kite.setAccessToken(session.access_token);
-            this.kiteSessionActive = true;
-
-            // Save the token to the repository so dashboard reports correct status
-            const now = new Date();
-            const expiryDate = new Date(now);
-            expiryDate.setUTCHours(0, 30, 0, 0); // 6 AM IST = 00:30 UTC
-            if (expiryDate <= now) {
-              expiryDate.setDate(expiryDate.getDate() + 1);
-            }
-
-            const tokenData: ZerodhaTokenData = {
-              accessToken: session.access_token,
-              expiresAt: expiryDate.toISOString(),
-              userId: env.zerodhaUserId,
-              apiKey: this.config.apiKey,
-            };
-
-            if (this.tokenRepo) {
-              try {
-                await this.tokenRepo.saveZerodhaToken(env.zerodhaUserId, tokenData);
-                process.env.ZERODHA_ACCESS_TOKEN = session.access_token;
-              } catch (saveError) {
-                logger.warn({ err: saveError }, "Failed to save Zerodha token to repository (non-fatal)");
-              }
-            }
-
-            logger.info({ broker: this.name, userId: env.zerodhaUserId }, "Zerodha session established via automated login");
-          } else {
-            logger.error({ broker: this.name }, "Automated login returned no access token. Please authenticate manually via GET /api/auth/zerodha/login");
-            this.kiteSessionActive = false;
-          }
-        } catch (error) {
-          logger.error({ err: error, broker: this.name }, "Automated Zerodha login failed. Please authenticate manually via GET /api/auth/zerodha/login");
-          this.kiteSessionActive = false;
-        }
-      } else {
-        logger.error({ broker: this.name }, "No valid authentication method available for Zerodha. Please authenticate via GET /api/auth/zerodha/login or set ZERODHA_USER_ID, ZERODHA_PASSWORD, and ZERODHA_TOTP_SECRET for automated login");
-        this.kiteSessionActive = false;
-      }
+      await this.establishSession(this.kite);
+      this.kiteSessionActive = true;
+      this.connected = true;
     } catch (error) {
-      logger.error({ err: error }, "Failed to initialise KiteConnect client");
       this.kite = undefined;
       this.kiteSessionActive = false;
+      throw error;
+    }
+  }
+
+  private async establishSession(kite: Connect): Promise<void> {
+    if (this.config.accessToken) {
+      kite.setAccessToken(this.config.accessToken);
+      // Kite tokens expire every morning and setAccessToken accepts anything,
+      // so check it with a cheap read before trusting it.
+      await kite.getProfile();
+      logger.info({ broker: this.name }, "Zerodha session established via access token");
+      return;
     }
 
-    this.connected = true;
+    if (this.config.requestToken && this.config.apiSecret) {
+      const session = await kite.generateSession(this.config.requestToken, this.config.apiSecret);
+      kite.setAccessToken(session.access_token);
+      logger.info({ broker: this.name }, "Zerodha session established via request token");
+      return;
+    }
+
+    if (env.zerodhaUserId && env.zerodhaPassword && env.zerodhaTotpSecret && this.config.apiSecret) {
+      logger.info({ broker: this.name }, "Attempting automated Zerodha login with TOTP");
+      let accessToken: string | undefined;
+      try {
+        accessToken = (await this.getAutomatedSession())?.access_token;
+      } catch (error) {
+        // Message only: the HTTP client's error carries the request body, which
+        // holds the password, and callers log what they catch.
+        throw new Error(`Automated Zerodha login failed: ${error instanceof Error ? error.message : "unknown error"}`);
+      }
+      if (!accessToken) {
+        throw new Error("Automated Zerodha login returned no access token");
+      }
+      kite.setAccessToken(accessToken);
+      await this.saveAutomatedToken(accessToken);
+      logger.info({ broker: this.name, userId: env.zerodhaUserId }, "Zerodha session established via automated login");
+      return;
+    }
+
+    throw new Error(
+      "No valid authentication method available for Zerodha. Authenticate via GET /api/auth/zerodha/login, or set ZERODHA_USER_ID, ZERODHA_PASSWORD and ZERODHA_TOTP_SECRET for automated login",
+    );
+  }
+
+  /** Save an automated login's token so the dashboard reports the right status. */
+  private async saveAutomatedToken(accessToken: string): Promise<void> {
+    if (!this.tokenRepo) return;
+
+    const now = new Date();
+    const expiryDate = new Date(now);
+    expiryDate.setUTCHours(0, 30, 0, 0); // 6 AM IST = 00:30 UTC
+    if (expiryDate <= now) {
+      expiryDate.setDate(expiryDate.getDate() + 1);
+    }
+
+    const tokenData: ZerodhaTokenData = {
+      accessToken,
+      expiresAt: expiryDate.toISOString(),
+      userId: env.zerodhaUserId,
+      apiKey: this.config.apiKey,
+    };
+
+    try {
+      await this.tokenRepo.saveZerodhaToken(env.zerodhaUserId, tokenData);
+      process.env.ZERODHA_ACCESS_TOKEN = accessToken;
+    } catch (saveError) {
+      logger.warn({ err: saveError }, "Failed to save Zerodha token to repository (non-fatal)");
+    }
   }
 
   /**

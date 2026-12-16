@@ -127,9 +127,9 @@ function buildPhases(app: Express): LifecyclePhase[] {
                 if (!state.container) return;
 
                 const broker = state.container.brokerClient;
-                await broker.connect();
 
                 if (env.brokerProvider === "paper" || env.paperTrading) {
+                    await broker.connect();
                     logger.info(
                         { broker: broker.name },
                         "Paper broker connected"
@@ -137,9 +137,13 @@ function buildPhases(app: Express): LifecyclePhase[] {
                     return;
                 }
 
-                if (!broker.isConnected()) {
+                // Live brokers reject connect() when they can't log in.
+                try {
+                    await broker.connect();
+                } catch (error) {
                     throw new Error(
-                        `Broker not authenticated for provider: ${env.brokerProvider}. Run authentication first.`
+                        `Broker not authenticated for provider: ${env.brokerProvider}. Fix its login settings, or start with PAPER_TRADING=true.`,
+                        { cause: error }
                     );
                 }
                 logger.info(

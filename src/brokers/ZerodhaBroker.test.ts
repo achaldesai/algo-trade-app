@@ -67,6 +67,7 @@ const buildKiteStub = () => {
     setAccessToken: () => {
       stats.setAccessToken += 1;
     },
+    getProfile: async () => ({ user_id: "AB1234" }),
     placeOrder: async () => {
       stats.placeOrder += 1;
       return { order_id: "order-1" };
@@ -99,11 +100,50 @@ afterEach(() => {
   mock.restoreAll();
 });
 
+describe("ZerodhaBroker.connect", () => {
+  const brokerWith = (config: Partial<ZerodhaBrokerConfig>, overrides: Record<string, unknown> = {}) =>
+    new ZerodhaBroker(
+      { ...baseConfig, apiKey: "key", ...config },
+      { dependencies: { createClient: () => ({ ...buildKiteStub().stub, ...overrides }) as unknown as Connect, now: () => now } },
+    );
+  const tokenException = async () => {
+    throw new Error("TokenException: Incorrect `api_key` or `access_token`.");
+  };
+
+  it("connects when Kite accepts the access token", async () => {
+    const broker = brokerWith({ accessToken: "access" });
+    await broker.connect();
+    assert.equal(broker.isConnected(), true);
+  });
+
+  const failures: Array<[string, ZerodhaBroker, RegExp]> = [
+    ["there is no API key", new ZerodhaBroker(baseConfig), /missing API key/],
+    ["there is no way to log in", brokerWith({}), /No valid authentication method/],
+    ["the access token has expired", brokerWith({ accessToken: "stale" }, { getProfile: tokenException }), /TokenException/],
+    ["the request token is rejected", brokerWith({ requestToken: "used", apiSecret: "secret" }, { generateSession: tokenException }), /TokenException/],
+  ];
+  for (const [reason, broker, message] of failures) {
+    it(`rejects and stays disconnected when ${reason}`, async () => {
+      await assert.rejects(() => broker.connect(), message);
+      assert.equal(broker.isConnected(), false);
+    });
+  }
+
+  it("can connect on a later attempt", async () => {
+    let up = false;
+    const broker = brokerWith({ accessToken: "access" }, { getProfile: async () => (up ? {} : tokenException()) });
+    await assert.rejects(() => broker.connect());
+    up = true;
+    await broker.connect();
+    assert.equal(broker.isConnected(), true);
+  });
+});
+
 describe("ZerodhaBroker fallback behaviour", () => {
   it("rejects orders when no API key is provided (no paper fallback)", async () => {
     const broker = new ZerodhaBroker(baseConfig);
 
-    await broker.connect();
+    await assert.rejects(() => broker.connect());
 
     await assert.rejects(
       () => broker.placeOrder(baseOrder),
@@ -124,7 +164,7 @@ describe("ZerodhaBroker fallback behaviour", () => {
       },
     );
 
-    await broker.connect();
+    await assert.rejects(() => broker.connect(), /boom/);
 
     await assert.rejects(
       () => broker.placeOrder(baseOrder),
@@ -311,7 +351,7 @@ describe("ZerodhaBroker.getFunds", () => {
 
   it("returns null without a session, on errors, or on a malformed response (no paper fallback)", async () => {
     const noSession = new ZerodhaBroker(baseConfig);
-    await noSession.connect();
+    await assert.rejects(() => noSession.connect());
     assert.equal(await noSession.getFunds(), null);
 
     const failing = liveBroker(async () => {
@@ -363,7 +403,7 @@ describe("ZerodhaBroker.getHoldings", () => {
 
   it("returns null without a session or when Kite fails (no paper fallback)", async () => {
     const noSession = new ZerodhaBroker(baseConfig);
-    await noSession.connect();
+    await assert.rejects(() => noSession.connect());
     assert.equal(await noSession.getHoldings(), null);
 
     const failing = liveBroker(async () => {

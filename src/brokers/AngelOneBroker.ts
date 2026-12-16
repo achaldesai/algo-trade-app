@@ -57,35 +57,30 @@ export class AngelOneBroker implements BrokerClient {
     this.dependencies = dependencies;
   }
 
+  /**
+   * Log in to Angel One. Rejects when no session can be established, so a
+   * connected broker is always one that can place orders.
+   */
   async connect(): Promise<void> {
     if (this.connected) {
       return;
     }
 
-    await this.fallback.connect();
-
     if (!this.config.apiKey || !this.config.clientId || !this.config.password) {
-      logger.warn(
-        { broker: this.name },
-        "Angel One broker disabled: missing credentials, using paper fallback"
-      );
-      this.connected = true;
-      return;
+      throw new Error("Angel One broker not connected: missing credentials");
     }
+
+    await this.fallback.connect();
 
     try {
       this.smartApi = this.dependencies.createClient(this.config.apiKey);
-
-      // Attempt authentication
       await this.authenticate();
-
       this.connected = true;
       logger.info({ broker: this.name }, "Angel One broker connected successfully");
     } catch (error) {
-      logger.error({ err: error }, "Failed to initialize Angel One broker");
       this.smartApi = undefined;
       this.authenticated = false;
-      this.connected = true; // Still mark as connected to use fallback
+      throw error;
     }
   }
 

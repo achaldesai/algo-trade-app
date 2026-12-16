@@ -339,10 +339,12 @@ export class TradingEngine extends EventEmitter {
     const closed: string[] = [];
     const notes: string[] = [];
 
+    const ledger = this.portfolioService.getSnapshot(userId).positions.filter((p) => p.netQuantity !== 0);
+    if (ledger.length === 0) return { openPositions: 0, closed, executions, failures, notes };
+
     const broker = await this.brokerFactory(userId);
     await this.ensureBrokerConnected(broker);
 
-    const ledger = this.portfolioService.getSnapshot(userId).positions.filter((p) => p.netQuantity !== 0);
     const trades = this.portfolioService.listTrades(userId); // newest first
     const lastPrice = (symbol: string) => trades.find((t) => t.symbol === symbol)?.price;
 

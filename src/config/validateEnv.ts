@@ -27,7 +27,7 @@ export const validateEnvironment = async (env: EnvConfig): Promise<void> => {
       && env.brokerApiSecret.trim().length > 0;
 
     if (!hasAccessToken && !hasRequestFlow && !hasAutomatedLogin) {
-      warnings.push("Zerodha broker will operate in paper mode because no valid authentication method is configured. Set BROKER_ACCESS_TOKEN, or (BROKER_REQUEST_TOKEN + BROKER_API_SECRET), or (ZERODHA_USER_ID + ZERODHA_PASSWORD + ZERODHA_TOTP_SECRET + BROKER_API_SECRET) for automated login.");
+      warnings.push("Zerodha login is not configured, so live startup will stop at the broker phase (PAPER_TRADING=true skips it). Set BROKER_ACCESS_TOKEN, or (BROKER_REQUEST_TOKEN + BROKER_API_SECRET), or (ZERODHA_USER_ID + ZERODHA_PASSWORD + ZERODHA_TOTP_SECRET + BROKER_API_SECRET) for automated login.");
     }
 
     if (!SUPPORTED_EXCHANGES.has(env.brokerDefaultExchange.toUpperCase())) {

@@ -321,6 +321,18 @@ describe("TradingEngine.sellAllPositions", () => {
       riskManager: createTestRiskManager(),
     });
 
+  it("needs no broker login when there is nothing to close", async () => {
+    const engine = new TradingEngine({
+      brokerFactory: async () => {
+        throw new Error("Broker unavailable");
+      },
+      portfolioService: ledgerOf([["INFY", "BUY", 10, 1500], ["INFY", "SELL", 10, 1510]]).service,
+      marketData: new MarketDataService(),
+      riskManager: createTestRiskManager(),
+    });
+    assert.deepEqual(await engine.sellAllPositions("u"), { openPositions: 0, closed: [], executions: [], failures: [], notes: [] });
+  });
+
   it("closes the ledger's net positions on a restarted paper broker, at the last ledger price", async () => {
     // The 2026-11-19 case: five 10-share longs, server restarted, no live ticks.
     const ledger = ledgerOf([
