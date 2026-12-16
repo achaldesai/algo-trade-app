@@ -2,6 +2,7 @@ import type BrokerClient from "../brokers/BrokerClient";
 import type { BrokerOrderExecution } from "../types";
 import { fillSince } from "../utils/fills";
 import { istDayKey } from "../utils/marketHours";
+import { AsyncMutex } from "../util/AsyncMutex";
 import logger from "../utils/logger";
 import { STOP_LOSS_TAG } from "./StopLossMonitor";
 import type TradingEngine from "./TradingEngine";
@@ -9,7 +10,7 @@ import type TradingEngine from "./TradingEngine";
 const CHECK_INTERVAL_MS = 5_000;
 
 export interface OpenOrderMonitorDeps {
-    tradingEngine: Pick<TradingEngine, "on" | "recordFill">;
+    tradingEngine: Pick<TradingEngine, "on" | "recordFill" | "orderFinished">;
     brokerFactory: (userId: string) => Promise<BrokerClient>;
     /** Clock, for tests. */
     now?: () => Date;
@@ -34,8 +35,9 @@ interface OpenOrder {
 export class OpenOrderMonitor {
     private readonly orders = new Map<string, OpenOrder>();
     private readonly now: () => Date;
+    /** One look at the broker at a time, so a fill can't be booked twice. */
+    private readonly mutex = new AsyncMutex();
     private timer?: NodeJS.Timeout;
-    private checking = false;
 
     constructor(private readonly deps: OpenOrderMonitorDeps) {
         this.now = deps.now ?? (() => new Date());
@@ -63,20 +65,49 @@ export class OpenOrderMonitor {
     }
 
     async check(): Promise<void> {
-        if (this.checking) return; // a slow broker mustn't get a fill booked twice
-        this.checking = true;
-        try {
+        if (this.mutex.isLocked) return; // a slow broker: don't queue up checks
+        await this.mutex.runExclusive(async () => {
+            for (const [orderId, order] of this.orders) await this.followUp(orderId, order);
+        });
+    }
+
+    /**
+     * Call off a user's open sells (of one stock, or all) before an emergency
+     * sell, which would otherwise sell the same shares again, and book what
+     * they did fill. Never throws: one that can't be called off stays open, and
+     * TradingEngine.hasOpenSell() says so.
+     */
+    async cancelSells(userId: string, symbol?: string): Promise<void> {
+        await this.mutex.runExclusive(async () => {
             for (const [orderId, order] of this.orders) {
+                const { request } = order.booked;
+                if (order.userId !== userId || request.side !== "SELL" || (symbol && request.symbol !== symbol)) continue;
                 try {
-                    if (await this.settle(orderId, order)) this.orders.delete(orderId);
+                    const broker = await this.deps.brokerFactory(userId);
+                    await broker.cancelOrder(orderId);
                 } catch (err) {
-                    logger.error({ err, orderId, userId: order.userId }, "Failed to follow up an open order");
+                    logger.warn({ err, orderId, userId }, "Could not call off an open sell; it may have finished already");
                 }
-                this.giveUpAfterItsDay(orderId, order);
+                await this.followUp(orderId, order);
             }
-        } finally {
-            this.checking = false;
+        });
+    }
+
+    private async followUp(orderId: string, order: OpenOrder): Promise<void> {
+        try {
+            if (await this.settle(orderId, order)) this.finish(orderId, order);
+        } catch (err) {
+            logger.error({ err, orderId, userId: order.userId }, "Failed to follow up an open order");
         }
+        this.giveUpAfterItsDay(orderId, order);
+    }
+
+    private finish(orderId: string, { userId, booked: { request } }: OpenOrder): void {
+        this.orders.delete(orderId);
+        const another = [...this.orders.values()].some(
+            (o) => o.userId === userId && o.booked.request.symbol === request.symbol && o.booked.request.side === request.side
+        );
+        if (!another) this.deps.tradingEngine.orderFinished(userId, request);
     }
 
     /** Book what has filled since the last look. True once nothing more can fill. */
@@ -94,9 +125,10 @@ export class OpenOrderMonitor {
         return !status.open;
     }
 
-    private giveUpAfterItsDay(orderId: string, { userId, booked, day }: OpenOrder): void {
+    private giveUpAfterItsDay(orderId: string, order: OpenOrder): void {
+        const { userId, booked, day } = order;
         if (!this.orders.has(orderId) || istDayKey(this.now()) === day) return;
-        this.orders.delete(orderId);
+        this.finish(orderId, order);
         logger.error(
             { orderId, userId, symbol: booked.request.symbol, booked: booked.filledQuantity, ordered: booked.request.quantity },
             "Never learned how this order ended; compare the ledger with the broker"

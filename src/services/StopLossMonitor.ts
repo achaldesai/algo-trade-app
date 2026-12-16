@@ -7,6 +7,7 @@ import type { StopLossConfig } from "../db/repositories/StopLossRepo";
 import type { StopLossRepo } from "../db/repositories/StopLossRepo";
 import type { RiskManager } from "./RiskManager";
 import { fillSince } from "../utils/fills";
+import { istDayKey } from "../utils/marketHours";
 import logger from "../utils/logger";
 import env from "../config/env";
 
@@ -16,6 +17,8 @@ export interface StopLossMonitorOptions {
     stopLossRepository: StopLossRepo;
     riskManager: RiskManager;
     brokerFactory?: (userId: string) => Promise<BrokerClient>;
+    /** Calls off a strategy's open sells of a stock (OpenOrderMonitor). */
+    cancelSells?: (userId: string, symbol: string) => Promise<void>;
     /** Clock in ms, for tests. */
     now?: () => number;
 }
@@ -28,6 +31,9 @@ export const STOP_LOSS_TAG = "STOP-LOSS";
  */
 const RETRY_DELAY_MS = 10_000;
 
+/** Shorter pause while another sell of the same shares is in the way. */
+const OTHER_SELL_DELAY_MS = 1_000;
+
 /** A stop-loss order that hadn't fully filled when placeOrder() returned. */
 interface UnsettledOrder {
     userId: string;
@@ -36,6 +42,8 @@ interface UnsettledOrder {
     /** Part of it already booked in the ledger. */
     filledQuantity: number;
     averagePrice: number;
+    /** IST day it was placed. Orders are valid for that day only. */
+    day: string;
     event: StopLossTriggeredEvent;
 }
 
@@ -65,6 +73,7 @@ export class StopLossMonitor extends EventEmitter {
     private readonly repository: StopLossRepo;
     private readonly riskManager: RiskManager;
     private readonly brokerFactory?: (userId: string) => Promise<BrokerClient>;
+    private readonly cancelSells?: (userId: string, symbol: string) => Promise<void>;
     private readonly symbolQueues = new Map<string, Promise<void>>();
     private readonly tickQueues = new Map<string, Promise<void>>();
     /** In memory only: after a restart a breached stop sends a fresh order. */
@@ -82,6 +91,7 @@ export class StopLossMonitor extends EventEmitter {
         this.repository = options.stopLossRepository;
         this.riskManager = options.riskManager;
         this.brokerFactory = options.brokerFactory;
+        this.cancelSells = options.cancelSells;
         this.now = options.now ?? Date.now;
         // Not tied to start()/stop(): an order can fill after trading was
         // stopped, and its stop must still cover exactly the shares held.
@@ -348,8 +358,9 @@ export class StopLossMonitor extends EventEmitter {
             // Check if stop-loss is breached
             const key = `${config.userId}:${config.symbol}`;
             if (tick.price <= currentConfig.stopLossPrice && !this.unsettledOrders.has(key) && !this.isWaiting(key)) {
+                const unsold = await this.clearOtherSells(key, currentConfig);
                 // Pass true to skip lock check because queue already serializes access
-                await this.executeStopLoss(currentConfig, tick, true);
+                if (unsold) await this.executeStopLoss(unsold, tick, true);
             }
         }
     }
@@ -384,6 +395,25 @@ export class StopLossMonitor extends EventEmitter {
     }
 
     /**
+     * A strategy's sell of the same shares may still be out. Call it off and
+     * return the stop for what it left; undefined if nothing is left, or if it
+     * may still fill, in which case the stop tries again shortly.
+     */
+    private async clearOtherSells(key: string, config: StopLossConfig): Promise<StopLossConfig | undefined> {
+        const { userId, symbol } = config;
+        if (!this.tradingEngine.hasOpenSell(userId, symbol)) return config;
+
+        await this.cancelSells?.(userId, symbol);
+        await this.symbolQueues.get(key); // what it did sell is being taken off the stop
+        if (this.tradingEngine.hasOpenSell(userId, symbol)) {
+            this.retryAt.set(key, this.now() + OTHER_SELL_DELAY_MS);
+            logger.warn({ userId, symbol }, "Stop-loss breached, but another sell of these shares is still open; waiting for it");
+            return undefined;
+        }
+        return this.repository.get(userId, symbol);
+    }
+
+    /**
      * Find out what became of an order that hadn't fully filled: book what has
      * filled since, and once it is finished let the stop fire again for the rest.
      */
@@ -395,6 +425,14 @@ export class StopLossMonitor extends EventEmitter {
             const broker = await this.brokerFactory?.(userId);
             const status = await broker?.getOrderStatus?.(orderId);
             if (!status) {
+                if (istDayKey(new Date(this.now())) !== order.day) {
+                    logger.error(
+                        { symbol: request.symbol, userId, orderId, booked: order.filledQuantity, ordered: request.quantity },
+                        "Never learned how a stop-loss order ended; the stop can fire again. Compare the ledger with the broker"
+                    );
+                    this.forgetOrder(key, order);
+                    return;
+                }
                 logger.error(
                     { symbol: request.symbol, orderId },
                     "Can't tell whether the last stop-loss order filled; not sending another until the broker says"
@@ -411,8 +449,7 @@ export class StopLossMonitor extends EventEmitter {
             }
             if (status.open) return;
 
-            this.unsettledOrders.delete(key);
-            this.retryAt.delete(key);
+            this.forgetOrder(key, order);
             if (order.filledQuantity >= request.quantity) {
                 this.emit("stop-loss-executed", {
                     ...event,
@@ -422,6 +459,12 @@ export class StopLossMonitor extends EventEmitter {
         } catch (error) {
             logger.error({ err: error, symbol: request.symbol, orderId }, "Failed to follow up a stop-loss order");
         }
+    }
+
+    private forgetOrder(key: string, { userId, request }: UnsettledOrder): void {
+        this.unsettledOrders.delete(key);
+        this.retryAt.delete(key);
+        this.tradingEngine.orderFinished(userId, request);
     }
 
     /**
@@ -509,6 +552,7 @@ export class StopLossMonitor extends EventEmitter {
                     request: order,
                     filledQuantity: sold,
                     averagePrice: execution.averagePrice,
+                    day: istDayKey(new Date(this.now())),
                     event,
                 });
             }

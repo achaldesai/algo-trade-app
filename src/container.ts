@@ -271,6 +271,7 @@ export function createContainer(dbManager: DatabaseManager): AppContainer {
     stopLossRepository: stopLossRepo,
     riskManager,
     brokerFactory: (userId: string) => brokerFactory.getBroker(userId),
+    cancelSells: (userId, symbol) => openOrderMonitor.cancelSells(userId, symbol),
   });
 
   const dailyLossMonitor = new DailyLossMonitor({ userRepo, portfolioService, riskManager });

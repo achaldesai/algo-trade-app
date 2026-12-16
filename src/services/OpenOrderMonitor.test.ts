@@ -33,6 +33,9 @@ describe("Orders that fill after placeOrder() returned", () => {
   /** Its answers to getOrderStatus(), in order; null when they run out. */
   let statuses: Array<BrokerOrderStatus | null>;
   let statusCalls: number;
+  /** Quantities ordered, and ids called off, at the scripted broker. */
+  let ordered: number[];
+  let calledOff: string[];
 
   beforeEach(async () => {
     root = await fs.mkdtemp(path.join(os.tmpdir(), "open-orders-"));
@@ -46,21 +49,28 @@ describe("Orders that fill after placeOrder() returned", () => {
 
     clock = Date.parse("2026-12-16T10:00:00+05:30");
     Object.assign(app.openOrderMonitor, { now: () => new Date(clock) });
+    Object.assign(app.stopLossMonitor, { now: () => clock });
     statuses = [];
     statusCalls = 0;
+    ordered = [];
+    calledOff = [];
 
     const broker = {
       name: "scripted",
       connect: async () => undefined,
       isConnected: () => true,
-      placeOrder: async (request: BrokerOrderRequest) => ({
-        id: "order-1",
-        request,
-        status: filledAtOnce < request.quantity ? "PARTIALLY_FILLED" : "FILLED",
-        filledQuantity: filledAtOnce,
-        averagePrice: 100,
-        executedAt: new Date(),
-      }),
+      placeOrder: async (request: BrokerOrderRequest) => {
+        ordered.push(request.quantity);
+        return {
+          id: `order-${ordered.length}`,
+          request,
+          status: filledAtOnce < request.quantity ? "PARTIALLY_FILLED" : "FILLED",
+          filledQuantity: filledAtOnce,
+          averagePrice: 100,
+          executedAt: new Date(),
+        };
+      },
+      cancelOrder: async (orderId: string) => void calledOff.push(orderId),
       getOrderStatus: async () => {
         statusCalls += 1;
         return statuses.shift() ?? null;
@@ -77,12 +87,18 @@ describe("Orders that fill after placeOrder() returned", () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
-  const place = async (order: Pick<BrokerOrderRequest, "side" | "quantity"> & { tag?: string }, filled: number) => {
+  type Order = Pick<BrokerOrderRequest, "side" | "quantity"> & { tag?: string };
+  const tryToPlace = async (order: Order, filled: number) => {
     filledAtOnce = filled;
     const broker = await app.brokerFactory.getBroker(userId);
     const signal = { strategyId: "test", description: "", requestedOrders: [{ symbol: "INFY", type: "MARKET" as const, price: 100, ...order }] };
     const { failures } = await app.tradingEngine.executeSignal(userId, broker, signal);
-    assert.deepEqual(failures, []);
+    return failures.map((f) => f.error);
+  };
+  const place = async (order: Order, filled: number) => assert.deepEqual(await tryToPlace(order, filled), []);
+  const priceFallsTo = async (price: number) => {
+    app.marketDataService.updateTick({ symbol: "INFY", price, volume: 1 });
+    await sleep(50); // the stop-loss monitor works through its queue
   };
   const position = () => {
     const held = app.portfolioService.getSnapshot(userId).positions.find((p) => p.symbol === "INFY");
@@ -157,5 +173,100 @@ describe("Orders that fill after placeOrder() returned", () => {
     await app.openOrderMonitor.check();
     await app.openOrderMonitor.check();
     assert.equal(statusCalls, 4);
+  });
+
+  describe("one sell of a stock at a time", () => {
+    const open = (filledQuantity: number): BrokerOrderStatus => ({ open: true, filledQuantity, averagePrice: 95 });
+    const finished = (filledQuantity: number): BrokerOrderStatus => ({ open: false, filledQuantity, averagePrice: 95 });
+
+    beforeEach(async () => {
+      await place({ side: "BUY", quantity: 10 }, 10);
+      assert.equal(await stopCovers(), 10);
+    });
+
+    it("calls off a strategy's open sell before the stop-loss sells, and sells only what is left", async () => {
+      await place({ side: "SELL", quantity: 10, tag: "VWAP-1" }, 0);
+      statuses = [finished(4)]; // 4 filled before it was called off
+      filledAtOnce = 6;
+      await priceFallsTo(90);
+      assert.deepEqual(calledOff, ["order-2"]);
+      assert.deepEqual(ordered, [10, 10, 6]);
+      assert.equal(position()[0], 0);
+      assert.equal(await stopCovers(), undefined);
+    });
+
+    it("holds the stop-loss back while the strategy's sell may still fill", async () => {
+      await place({ side: "SELL", quantity: 10, tag: "VWAP-1" }, 0);
+      statuses = [open(0)]; // couldn't be called off
+      await priceFallsTo(90);
+      assert.deepEqual(ordered, [10, 10]);
+      assert.equal(await stopCovers(), 10, "still armed");
+
+      clock += 1_000;
+      statuses = [finished(10)]; // it filled after all
+      await priceFallsTo(89);
+      assert.deepEqual(ordered, [10, 10]);
+      assert.equal(position()[0], 0);
+      assert.equal(await stopCovers(), undefined);
+    });
+
+    it("doesn't let a strategy sell shares that already have a sell out", async () => {
+      await place({ side: "SELL", quantity: 10, tag: "VWAP-1" }, 0);
+      assert.match((await tryToPlace({ side: "SELL", quantity: 10, tag: "VWAP-2" }, 10))[0], /still open/);
+
+      statuses = [finished(4)];
+      await app.openOrderMonitor.check();
+      await place({ side: "SELL", quantity: 6, tag: "VWAP-3" }, 6);
+      assert.deepEqual(ordered, [10, 10, 6]);
+    });
+
+    it("doesn't let a strategy sell shares the stop-loss is selling", async () => {
+      filledAtOnce = 4;
+      await priceFallsTo(90);
+      assert.match((await tryToPlace({ side: "SELL", quantity: 6 }, 6))[0], /still open/);
+
+      clock += 10_000;
+      statuses = [finished(4)];
+      await priceFallsTo(99); // settled, and no longer below the stop
+      await place({ side: "SELL", quantity: 6 }, 6);
+      assert.equal(position()[0], 0);
+    });
+
+    it("counts a panic sell that is still open, until every open sell of the stock is done", async () => {
+      await place({ side: "SELL", quantity: 10, tag: "VWAP-1" }, 0);
+      filledAtOnce = 0;
+      await app.tradingEngine.sellAllPositions(userId); // pressed while the first is out
+      const isOpen = () => app.tradingEngine.hasOpenSell(userId, "INFY");
+      statuses = [finished(0), open(0)];
+      await app.openOrderMonitor.check();
+      assert.equal(isOpen(), true, "the panic sell may still fill");
+      statuses = [finished(10)];
+      await app.openOrderMonitor.check();
+      assert.equal(isOpen(), false);
+      assert.equal(position()[0], 0);
+    });
+
+    it("lets go of a sell the broker refused", async () => {
+      const broker = await app.brokerFactory.getBroker(userId);
+      const { placeOrder } = broker;
+      broker.placeOrder = async () => {
+        throw new Error("RMS: order rejected");
+      };
+      assert.match((await tryToPlace({ side: "SELL", quantity: 10 }, 10))[0], /RMS/);
+      broker.placeOrder = placeOrder;
+      await place({ side: "SELL", quantity: 10 }, 10);
+    });
+
+    it("calls off every open sell for a panic sell, books what filled, and survives a broker error", async () => {
+      await place({ side: "SELL", quantity: 10, tag: "VWAP-1" }, 0);
+      const broker = await app.brokerFactory.getBroker(userId);
+      broker.cancelOrder = async () => {
+        throw new Error("already finished");
+      };
+      statuses = [finished(7)];
+      await app.openOrderMonitor.cancelSells(userId);
+      assert.equal(position()[0], 3);
+      assert.equal(app.tradingEngine.hasOpenSell(userId, "INFY"), false);
+    });
   });
 });

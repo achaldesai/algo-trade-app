@@ -464,6 +464,12 @@ describe("ZerodhaBroker order status", () => {
     const cancelled = await (await brokerWith([order("CANCELLED", 2)])).placeOrder(baseOrder);
     assert.deepEqual([cancelled.status, cancelled.filledQuantity], ["PARTIALLY_FILLED", 2]);
 
+    // Kite promises an average price for COMPLETE orders only. Without one the
+    // shares can't be booked yet, but calling the order rejected would invite
+    // a second sell of shares that did trade.
+    const unpriced = await (await brokerWith([{ ...order("CANCELLED", 2), average_price: 0 }])).placeOrder(baseOrder);
+    assert.deepEqual([unpriced.status, unpriced.filledQuantity], ["PARTIALLY_FILLED", 0]);
+
     const rejected = await (await brokerWith([{ ...order("REJECTED", 0), status_message: "RMS: margin exceeds" }])).placeOrder(baseOrder);
     assert.deepEqual([rejected.status, rejected.message], ["REJECTED", "RMS: margin exceeds"]);
   });

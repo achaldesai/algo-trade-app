@@ -38,6 +38,10 @@ class MockTradingEngine extends EventEmitter {
         return this.activeBroker;
     }
 
+    hasOpenSell() {
+        return false;
+    }
+
     async executeSignal(_userId: string, _broker: unknown, signal: { requestedOrders: BrokerOrderRequest[] }) {
         return {
             signal,
@@ -629,6 +633,15 @@ describe("StopLossMonitor when the sell doesn't fully fill", () => {
         await h.tick(94, RETRY);
         assert.deepStrictEqual(h.orders(), [10]);
         assert.strictEqual(h.armedFor(), 10);
+        h.monitor.stop();
+    });
+
+    it("can fire again the next day even if it never learned how the first order ended", async () => {
+        const h = await harness([{ status: "PARTIALLY_FILLED", filledQuantity: 0 }, { status: "FILLED", filledQuantity: 10 }]);
+        await h.tick(96);
+        await h.tick(95, 24 * 3600_000); // orders are valid for the day only
+        assert.deepStrictEqual(h.orders(), [10, 10]);
+        assert.strictEqual(h.armedFor(), undefined);
         h.monitor.stop();
     });
 });

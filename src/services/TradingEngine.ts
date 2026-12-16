@@ -69,6 +69,13 @@ export class TradingEngine extends EventEmitter {
 
   private readonly brokerAlertAt = new Map<string, number>();
 
+  /**
+   * Stocks with a sell out, as `userId:symbol`, from just before it is placed
+   * until nothing more of it can fill. One at a time: the ledger only drops
+   * when a sell fills, so a second one could sell the same shares again.
+   */
+  private readonly openSells = new Set<string>();
+
   constructor(options: TradingEngineOptions) {
     super();
     this.brokerFactory = options.brokerFactory;
@@ -277,17 +284,33 @@ export class TradingEngine extends EventEmitter {
           }
         }
 
-        const execution = await broker.placeOrder(order);
-        if (execution.status === "REJECTED" && execution.filledQuantity === 0) {
-          throw new Error(`Order rejected by broker${execution.message ? `: ${execution.message}` : ""}`);
+        if (order.side === "SELL" && this.hasOpenSell(userId, order.symbol)) {
+          // Not a broken order, so no trade-failed alert: strategies repeat
+          // their signal until the position is gone.
+          const error = `Another sell of ${order.symbol} is still open`;
+          logger.info({ userId, strategyId: signal.strategyId, symbol: order.symbol }, error);
+          failures.push({ request: order, error });
+          continue;
         }
-        if (checksPaperCash && paperCash !== undefined && execution.filledQuantity > 0) {
-          paperCash += (order.side === "BUY" ? -1 : 1) * execution.averagePrice * execution.filledQuantity;
-        }
-        this.riskManager.recordExecution(userId, execution);
-        executions.push(execution);
 
-        await this.bookExecution(userId, broker, execution);
+        this.orderOpened(userId, order);
+        let mayStillFill = false;
+        try {
+          const execution = await broker.placeOrder(order);
+          if (execution.status === "REJECTED" && execution.filledQuantity === 0) {
+            throw new Error(`Order rejected by broker${execution.message ? `: ${execution.message}` : ""}`);
+          }
+          mayStillFill = this.mayStillFill(broker, execution);
+          if (checksPaperCash && paperCash !== undefined && execution.filledQuantity > 0) {
+            paperCash += (order.side === "BUY" ? -1 : 1) * execution.averagePrice * execution.filledQuantity;
+          }
+          this.riskManager.recordExecution(userId, execution);
+          executions.push(execution);
+
+          await this.bookExecution(userId, broker, execution);
+        } finally {
+          if (!mayStillFill) this.orderFinished(userId, order);
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : "Order execution failed";
         failures.push({ request: order, error: message, details: this.serializeError(error) });
@@ -301,15 +324,35 @@ export class TradingEngine extends EventEmitter {
 
   /**
    * Book what an order filled at once, and announce it as open when the rest
-   * may still fill, so that OpenOrderMonitor books that too.
+   * may still fill, so that OpenOrderMonitor books that too. Announced first:
+   * it must be followed up even if the booking fails.
    */
   private async bookExecution(userId: string, broker: BrokerClient, execution: BrokerOrderExecution): Promise<void> {
+    if (this.mayStillFill(broker, execution)) {
+      this.orderOpened(userId, execution.request);
+      this.emit("order-open", { userId, execution });
+    }
     if (execution.filledQuantity > 0) {
       await this.recordFill(userId, execution.request, execution);
     }
-    if (execution.status === "PARTIALLY_FILLED" && broker.getOrderStatus) {
-      this.emit("order-open", { userId, execution });
-    }
+  }
+
+  private mayStillFill(broker: BrokerClient, execution: BrokerOrderExecution): boolean {
+    return execution.status === "PARTIALLY_FILLED" && broker.getOrderStatus !== undefined;
+  }
+
+  /** Whether a sell of this stock is out that may still fill. */
+  hasOpenSell(userId: string, symbol: string): boolean {
+    return this.openSells.has(`${userId}:${symbol}`);
+  }
+
+  orderOpened(userId: string, { side, symbol }: BrokerOrderRequest): void {
+    if (side === "SELL") this.openSells.add(`${userId}:${symbol}`);
+  }
+
+  /** Called by whoever follows an open order up, once nothing more of it can fill. */
+  orderFinished(userId: string, { side, symbol }: BrokerOrderRequest): void {
+    if (side === "SELL") this.openSells.delete(`${userId}:${symbol}`);
   }
 
   /**

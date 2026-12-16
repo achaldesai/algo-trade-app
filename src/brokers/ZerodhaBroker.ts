@@ -365,11 +365,14 @@ export class ZerodhaBroker implements BrokerClient {
     if (kiteOrder) {
       const { filledQuantity, averagePrice } = this.filledSoFar(kiteOrder, trades);
       const executedAt = this.resolveOrderExecutedAt(kiteOrder);
+      // Shares that traded but have no price yet are still to be booked, so the
+      // order isn't finished for us, whatever Kite's status says.
+      const unpriced = (kiteOrder.filled_quantity ?? 0) > filledQuantity;
 
       return {
         id: orderId,
         request: order,
-        status: this.resolveStatus(filledQuantity, order.quantity, kiteOrder.status),
+        status: unpriced ? "PARTIALLY_FILLED" : this.resolveStatus(filledQuantity, order.quantity, kiteOrder.status),
         filledQuantity,
         averagePrice,
         executedAt,

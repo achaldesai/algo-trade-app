@@ -29,6 +29,11 @@ const mockTradingEngine = {
     sellAllPositions: mock.fn(async () => panicResult),
 };
 
+const mockOpenOrderMonitor = {
+    // Must come first: a strategy's sell still out could sell the same shares.
+    cancelSells: mock.fn(async () => { assert.equal(mockTradingEngine.sellAllPositions.mock.callCount(), 0); }),
+};
+
 const mockStopLossRepo = {
     delete: mock.fn(async () => undefined),
 };
@@ -50,6 +55,7 @@ const mockUserRepo = {
 // Partial mock container
 const mockContainer = {
     tradingEngine: mockTradingEngine,
+    openOrderMonitor: mockOpenOrderMonitor,
     stopLossMonitor: mockStopLossMonitor,
     tradingLoopService: mockLoopService,
     userRepo: mockUserRepo,
@@ -104,6 +110,7 @@ describe("Control Routes", () => {
         mockStopLossMonitor.start.mock.resetCalls();
         mockStopLossMonitor.stop.mock.resetCalls();
         mockTradingEngine.sellAllPositions.mock.resetCalls();
+        mockOpenOrderMonitor.cancelSells.mock.resetCalls();
         mockStopLossRepo.delete.mock.resetCalls();
         mockAutoTrading.markManualStop.mock.resetCalls();
         mockAutoTrading.clearManualStop.mock.resetCalls();
@@ -205,6 +212,7 @@ describe("Control Routes", () => {
         assert.strictEqual(res.statusCode, 200);
         assert.strictEqual(mockLoopService.stop.mock.callCount(), 1);
         assert.strictEqual(mockStopLossMonitor.stop.mock.callCount(), 1);
+        assert.strictEqual(mockOpenOrderMonitor.cancelSells.mock.callCount(), 1);
         // One user in mock, so sellAllPositions should be called once
         assert.strictEqual(mockTradingEngine.sellAllPositions.mock.callCount(), 1);
         const body = res._getJSONData();
